@@ -51,7 +51,7 @@ LLM_KEY = os.environ.get("GROQ_API_KEY") or os.environ.get("LLM_API_KEY", "")
 LLM_BASE = os.environ.get("LLM_BASE_URL", "https://api.groq.com/openai/v1").rstrip("/")
 LLM_MODEL = os.environ.get("LLM_MODEL", "openai/gpt-oss-120b")
 LLM_VISION_MODEL = os.environ.get("LLM_VISION_MODEL", "qwen/qwen3.8-27b")
-APP_PASSWORD = os.environ.get("APP_PASSWORD", "")
+APP_PASSWORD = os.environ.get("APP_PASSWORD", "").strip()
 
 app = Flask(__name__, static_folder="static", static_url_path="")
 app.config["MAX_CONTENT_LENGTH"] = 60 * 1024 * 1024
@@ -66,7 +66,7 @@ def _auth():
     if not APP_PASSWORD or request.path == "/healthz":
         return None
     a = request.authorization
-    if a and a.password and hmac.compare_digest(a.password, APP_PASSWORD):
+    if a and a.password and hmac.compare_digest(a.password.encode("utf-8"), APP_PASSWORD.encode("utf-8")):
         return None
     return Response("Login required", 401, {"WWW-Authenticate": 'Basic realm="Leer Nederlands"'})
 
