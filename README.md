@@ -8,7 +8,7 @@ note ngữ pháp từ YouTube hoặc sách, phòng luyện nói AI, kho tài li�
     .venv\Scripts\activate            # Windows  (macOS/Linux: source .venv/bin/activate)
     pip install -r requirements-dev.txt
     copy .env.example .env             # rồi điền GROQ_API_KEY (key tại console.groq.com); .env không bị commit
-    uvicorn asgi:asgi_app --reload --reload-exclude ".venv/*" --port 5000    # http://localhost:5000
+    uvicorn asgi:asgi_app --reload --reload-exclude .venv --reload-exclude data --port 5000    # http://localhost:5000
 
 Biến môi trường: `GROQ_API_KEY` (bắt buộc cho tính năng AI), `APP_PASSWORD` (tuỳ chọn: khoá cả site bằng mật khẩu).
 
