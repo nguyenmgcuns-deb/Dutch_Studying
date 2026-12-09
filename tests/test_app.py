@@ -280,3 +280,24 @@ def test_old_library_decks_are_backfilled_without_ai(client, mod, monkeypatch):
     j = wait_job(client, client.post(f"/api/decks/{did}/examples", json={}).get_json()["job"])
     assert j["status"] == "done" and j["result"]["updated"] == 1
     assert "Begroetingen" in prompts[0] and "hallo" not in prompts[0]
+
+
+def test_set_box_directly(client):
+    did = client.post("/api/decks", json={"name": "B"}).get_json()["id"]
+    cid = client.post(f"/api/decks/{did}/cards", json={"nl": "de kat", "en": "cat"}).get_json()["ids"][0]
+    assert client.post(f"/api/cards/{cid}/box", json={"box": 3}).get_json()["box"] == 3
+    assert client.post(f"/api/cards/{cid}/box", json={"box": 99}).get_json()["box"] == 5
+    assert client.post(f"/api/cards/{cid}/box", json={"box": "x"}).get_json()["box"] == 0
+    assert client.get(f"/api/decks/{did}").get_json()["cards"][0]["box"] == 0
+
+
+def test_import_limit_notes(client, mod, monkeypatch):
+    monkeypatch.setattr(mod, "llm", fake_llm({"items": [{"nl": "het woord", "en": "word"}]}))
+    words = "\n".join(f"woord{i}" for i in range(350))
+    j = wait_job(client, client.post("/api/vocab/import", json={"text": words}).get_json()["job"])
+    assert j["status"] == "done" and any("300" in n for n in j["result"]["notes"])
+    long_text = ("Dit is een lange zin over het leven in Nederland en de taal. " * 60 + "\n\n") * 10
+    j = wait_job(client, client.post("/api/vocab/import", json={"text": long_text}).get_json()["job"])
+    assert j["status"] == "done" and any("chỉ đọc" in n for n in j["result"]["notes"])
+    j = wait_job(client, client.post("/api/vocab/import", json={"text": "a = b\nc = d\ne = f"}).get_json()["job"])
+    assert j["result"]["notes"] == []

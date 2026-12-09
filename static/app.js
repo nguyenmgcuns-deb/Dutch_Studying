@@ -16,15 +16,20 @@ async function api(path, opts = {}) {
   if (!r.ok) throw new Error((data && data.error) || `Lỗi ${r.status}`);
   return data;
 }
-function toast(msg) { const t = $("#toast"); t.textContent = msg; t.classList.remove("hidden"); clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.add("hidden"), 3200); }
+function toast(msg, ms = 3200) { const t = $("#toast"); t.textContent = msg; t.classList.remove("hidden"); clearTimeout(toast.t); toast.t = setTimeout(() => t.classList.add("hidden"), ms); }
+/* Background job: poll progress, show elapsed time, and let the rat run its wheel while we wait. */
 async function runJob(id, onProg) {
-  for (;;) {
-    const j = await api("/api/jobs/" + id);
-    onProg && onProg(j.progress);
-    if (j.status === "done") return j.result;
-    if (j.status === "error") throw new Error(j.error);
-    await sleep(1500);
-  }
+  const t0 = Date.now(), mmss = () => { const s = Math.round((Date.now() - t0) / 1000); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`; };
+  Rat.busy();
+  try {
+    for (;;) {
+      const j = await api("/api/jobs/" + id);
+      onProg && onProg(`${j.progress} · ⏱ ${mmss()}`);
+      if (j.status === "done") { Rat.finish(true); return j.result; }
+      if (j.status === "error") throw new Error(j.error);
+      await sleep(1500);
+    }
+  } catch (e) { Rat.finish(false); throw e; }
 }
 function openModal(html) { $("#modalBody").innerHTML = html; $("#modal").classList.remove("hidden"); }
 function closeModal() { $("#modal").classList.add("hidden"); $("#modalBody").innerHTML = ""; stopSpeech(); document.onkeydown = null; }
@@ -150,10 +155,29 @@ function importPanel() {
   box.innerHTML = `<div class="card"><div class="tabs" id="impTabs"><button class="chip on" data-m="text">Dán text</button><button class="chip" data-m="url">Link</button><button class="chip" data-m="file">File (PDF/PPTX/DOCX/TXT/CSV)</button></div>
     <div class="row" style="margin-bottom:10px"><label class="f">Tên bộ thẻ<input id="impName" placeholder="vd. Hoofdstuk 3"></label>
     <label class="f">Nếu mỗi dòng là một cặp<select id="impOrder"><option value="nl-en">Hà Lan ⇒ Anh (huis = house)</option><option value="en-nl">Anh ⇒ Hà Lan (house = huis)</option></select></label></div>
-    <div id="impIn"></div><div class="kbd" style="margin:8px 0">Mỗi dòng một cặp ngăn bằng Tab, dấu phẩy, = hoặc - sẽ được nhập thẳng. Danh sách chỉ có từ Hà Lan → AI tự dịch sang tiếng Anh + tạo câu ví dụ. Văn bản dài/file giáo trình → AI trích từ vựng.</div>
+    <div id="impIn"></div><div id="impEst" class="kbd" style="margin:6px 0"></div>
+    <details class="limits"><summary>📏 Giới hạn &amp; nên import bao nhiêu?</summary><ul>
+      <li><b>Cặp từ</b> (<code>huis = house</code>, Tab, dấu phẩy, = hoặc -): <b>không giới hạn</b>, nhập ngay, không cần AI.</li>
+      <li><b>Chỉ có từ Hà Lan</b> (mỗi dòng 1 từ): AI dịch + viết câu ví dụ, <b>tối đa 300 từ</b>. Nên ≤ <b>100 từ</b>/lần (~30 giây).</li>
+      <li><b>Link / văn bản dài / file</b>: AI chỉ đọc <b>~21.000 ký tự đầu</b> (≈ 4–5 trang A4, 6 phần, mỗi phần ≤ 40 từ). Nên dùng <b>1 bài hoặc 1 chương</b> (≤ 10.000 ký tự, ~1 phút).</li>
+    </ul><p>Nhiều hơn mức nên dùng thì phần thừa <b>bị cắt</b> và chờ lâu hơn; key Groq miễn phí còn có thể bị giới hạn tốc độ (app tự thử lại). Hãy chia nhỏ để lấy đủ từ.</p></details>
     <button class="b pri" id="impGo">Import</button><div id="impOut"></div></div>`;
   let mode = "text";
-  const draw = () => { $("#impIn").innerHTML = mode === "text" ? '<textarea id="impText" placeholder="huis = house&#10;de fiets&#10;het brood&#10;…"></textarea>' : mode === "url" ? '<input id="impUrl" type="url" style="width:100%" placeholder="https://… (trang web, file .txt/.csv công khai)">' : '<input id="impFile" type="file" accept=".pdf,.pptx,.docx,.txt,.csv,.md,.tsv">'; };
+  let draw = () => { $("#impIn").innerHTML = mode === "text" ? '<textarea id="impText" placeholder="huis = house&#10;de fiets&#10;het brood&#10;…"></textarea>' : mode === "url" ? '<input id="impUrl" type="url" style="width:100%" placeholder="https://… (trang web, file .txt/.csv công khai)">' : '<input id="impFile" type="file" accept=".pdf,.pptx,.docx,.txt,.csv,.md,.tsv">'; };
+  const estimate = () => {
+    const el = $("#impEst"), t = $("#impText"); if (!el) return;
+    if (!t) { el.textContent = mode === "url" ? "Link: AI đọc tối đa ~21.000 ký tự đầu của trang." : "File: nên ≤ 1 chương; AI đọc tối đa ~21.000 ký tự đầu."; return; }
+    const lines = t.value.split(/\r?\n/).filter(l => l.trim()), chars = t.value.length;
+    if (!lines.length) { el.textContent = ""; return; }
+    const pairs = lines.filter(l => /\t|;| = | - | – |\|/.test(l)).length, short = chars / lines.length < 30;
+    let msg = `${lines.length} dòng · ${chars.toLocaleString()} ký tự → `, warn = false;
+    if (pairs >= 3 && pairs >= lines.length - pairs) msg += "cặp từ: nhập ngay ✓";
+    else if (lines.length >= 3 && short) { msg += `danh sách từ: ~${Math.max(5, Math.ceil(lines.length / 30) * 8)} giây`; if (lines.length > 300) { msg += " ⚠ quá 300 từ, phần sau bị bỏ"; warn = true; } else if (lines.length > 100) msg += " (hơi nhiều, nên ≤ 100)"; }
+    else { msg += `văn bản: AI trích từ, ~${Math.min(6, Math.ceil(chars / 3500)) * 10} giây`; if (chars > 21000) { msg += " ⚠ quá ~21.000 ký tự, phần sau bị bỏ"; warn = true; } else if (chars > 10000) msg += " (hơi dài, nên ≤ 10.000)"; }
+    el.textContent = msg; el.style.color = warn ? "var(--bad)" : "";
+  };
+  const draw0 = draw;
+  draw = () => { draw0(); const t = $("#impText"); if (t) t.oninput = estimate; estimate(); };
   draw();
   $("#impTabs").onclick = e => { const b = e.target.closest("button"); if (!b) return; mode = b.dataset.m; $$("#impTabs .chip").forEach(c => c.classList.toggle("on", c === b)); draw(); };
   $("#impGo").onclick = async () => {
@@ -167,7 +191,7 @@ function importPanel() {
       }
       const { job } = await api("/api/vocab/import", { json: body });
       const res = await runJob(job, p => out.innerHTML = `<div class="prog">${esc(p)}</div>`);
-      toast(`Đã thêm ${res.added} từ`); deckView(res.deck_id);
+      toast(`Đã thêm ${res.added} từ` + (res.notes && res.notes.length ? " · ⚠ " + res.notes.join(" ") : ""), res.notes && res.notes.length ? 9000 : 3200); deckView(res.deck_id);
     } catch (e) { out.innerHTML = `<div class="err">${esc(e.message)}</div>`; btn.disabled = false; }
   };
 }
@@ -177,7 +201,7 @@ async function deckView(id) {
   tabs.vocab.current = id;
   view.innerHTML = `
     <div class="row sp"><div><button class="b" id="back">← Các bộ thẻ</button></div><div class="row"><button class="b" id="ren">✎ Đổi tên</button><button class="b" id="rst">↺ Đặt lại tiến độ</button><button class="b" id="exs" title="AI viết câu ví dụ ngắn, thông dụng">✨ Tạo câu ví dụ</button><button class="b" id="csv">⬇ CSV</button><button class="b danger" id="del">🗑 Xoá bộ</button></div></div>
-    <h1 style="margin-top:14px">${esc(d.name)}</h1><p class="sub">${d.cards.length} thẻ · đã thuộc ${d.cards.filter(c => c.box >= 2).length}</p>
+    <h1 style="margin-top:14px">${esc(d.name)}</h1><p class="sub">${d.cards.length} thẻ · đã thuộc <span id="knownN">${d.cards.filter(c => c.box >= 2).length}</span> · <span class="kbd">rê chuột vào ○○○○○ rồi bấm để chọn tiến độ</span></p>
     <div class="row" style="margin-bottom:16px">
       <button class="b pri" data-mode="flash">🃏 Flashcards</button><button class="b pri" data-mode="mcq">✅ Trắc nghiệm</button>
       <button class="b pri" data-mode="type">⌨️ Gõ từ</button><button class="b pri" data-mode="match">🧩 Ghép cặp</button></div>
@@ -203,9 +227,17 @@ OK = viết lại tất cả ${d.cards.length} thẻ · Cancel = chỉ điền $
   $("#nAdd").onclick = async () => { const nl = $("#nNl").value, en = $("#nEn").value; if (!nl.trim() || !en.trim()) return toast("Cần nhập cả hai ô"); await api(`/api/decks/${id}/cards`, { json: { nl, en, example: $("#nEx").value } }); deckView(id); };
   $("#nTr").onclick = async () => { const nl = $("#nNl").value.trim(); if (!nl) return toast("Nhập từ Hà Lan trước"); $("#nTr").disabled = true; try { const r = await api("/api/translate", { json: { words: [nl] } }); const it = r.items[0]; $("#nNl").value = it.nl; $("#nEn").value = it.en; $("#nEx").value = it.example || ""; } catch (e) { toast(e.message); } $("#nTr").disabled = false; };
   const tb = $("#rows");
-  tb.innerHTML = d.cards.map(c => `<tr data-id="${c.id}"><td>${spk(c.nl)}</td><td>${esc(c.nl)}</td><td>${esc(c.en)}</td><td>${esc(c.example)}${c.example ? " " + spk(c.example) : ""}</td><td>${"●".repeat(c.box)}${"○".repeat(Math.max(0, 5 - c.box))}</td><td class="act"><button class="b ed">✎</button> <button class="b danger dl">✕</button></td></tr>`).join("");
+  tb.innerHTML = d.cards.map(c => `<tr data-id="${c.id}"><td>${spk(c.nl)}</td><td>${esc(c.nl)}</td><td>${esc(c.en)}</td><td>${esc(c.example)}${c.example ? " " + spk(c.example) : ""}</td><td class="pg">${dots(c.box)}</td><td class="act"><button class="b ed">✎</button> <button class="b danger dl">✕</button></td></tr>`).join("");
   tb.onclick = async e => {
     const tr = e.target.closest("tr"); if (!tr) return; const c = d.cards.find(x => x.id === +tr.dataset.id);
+    const dot = e.target.closest("[data-box]");
+    if (dot) {  // click dot n = set progress n; clicking the current level again lowers it by one
+      const n = +dot.dataset.box, nb = n === c.box ? n - 1 : n, up = nb > c.box;
+      c.box = nb; tr.querySelector(".pg").innerHTML = dots(nb); $("#knownN").textContent = d.cards.filter(x => x.box >= 2).length;
+      if (up) Rat.reward();
+      api(`/api/cards/${c.id}/box`, { json: { box: nb } }).catch(er => toast(er.message));
+      return;
+    }
     if (e.target.closest(".dl")) { await api("/api/cards/" + c.id, { method: "DELETE" }); tr.remove(); }
     if (e.target.closest(".ed")) {
       tr.innerHTML = `<td></td><td><input value="${esc(c.nl)}"></td><td><input value="${esc(c.en)}"></td><td><input value="${esc(c.example)}"></td><td></td><td class="act"><button class="b pri sv">✓</button></td>`;
@@ -221,10 +253,13 @@ function study(mode, deck) {
   const mk = { flash: flashMode, mcq: mcqMode, type: typeMode, match: matchMode }[mode];
   mk(deck);
 }
+/* 5 progress dots; DOM order 5..1 + row-reverse so CSS can highlight "this dot and all before it" on hover */
+const dots = b => `<span class="dots" title="Bấm để chọn tiến độ (bấm lại chấm cuối để giảm)">${[5, 4, 3, 2, 1].map(n => `<button type="button" data-box="${n}" class="${n <= b ? "on" : ""}" aria-label="Tiến độ ${n}/5"></button>`).join("")}</span>`;
+const saveProg = (c, id) => api(`/api/cards/${id}/progress`, { json: { known: c } }).catch(() => { });
 const prog = (c, id) => (c ? Rat.reward() : Rat.beg(), api(`/api/cards/${id}/progress`, { json: { known: c } }).catch(() => { }));
 
 function flashMode(deck) {
-  let front = "nl", auto = true, onlyNew = false, list = [], i = 0, flipped = false, known = 0;
+  let front = "nl", auto = true, onlyNew = false, list = [], i = 0, flipped = false, seen = false, known = 0;
   const start = () => { list = shuffle(onlyNew ? deck.cards.filter(c => c.box < 2) : deck.cards); if (!list.length) { toast("Tất cả thẻ đã thuộc! Tắt 'chỉ thẻ chưa thuộc'."); list = shuffle(deck.cards); onlyNew = false; } i = 0; known = 0; draw(); };
   const draw = () => {
     if (i >= list.length) { Rat.done(); openModal(`<h2>Hoàn thành 🎉</h2><p class="big">${known}/${list.length} thẻ đã thuộc</p><div class="row"><button class="b pri" id="again">Học lại</button><button class="b" id="cl">Đóng</button></div>`); $("#again").onclick = start; $("#cl").onclick = () => { closeModal(); deckView(deck.id); }; document.onkeydown = null; return; }
@@ -232,12 +267,17 @@ function flashMode(deck) {
     openModal(`<div class="row sp"><b>Flashcards · ${i + 1}/${list.length}</b><div class="row"><label><input type="checkbox" id="oA" ${auto ? "checked" : ""}> tự đọc</label><label><input type="checkbox" id="oN" ${onlyNew ? "checked" : ""}> chỉ thẻ chưa thuộc</label><select id="oF"><option value="nl" ${front === "nl" ? "selected" : ""}>Mặt trước: NL</option><option value="en" ${front === "en" ? "selected" : ""}>Mặt trước: EN</option></select></div></div>
       <div class="fc-wrap"><div class="fc ${flipped ? "flip" : ""}" id="fc"><div class="front">${esc(F)}${front === "nl" ? spk(c.nl) : ""}</div><div class="back">${esc(B)}${front === "en" ? spk(c.nl) : ""}${c.example ? `<small>${esc(c.example)} ${spk(c.example)}</small>` : ""}</div></div></div>
       <div class="row" style="justify-content:center"><button class="b danger" id="no">✗ Chưa thuộc (1)</button><button class="b" id="fl">Lật (Space)</button><button class="b pri" id="yes">✓ Đã thuộc (2)</button></div><p class="kbd" style="text-align:center">← → để chuyển thẻ</p>`);
-    const fc = $("#fc"); fc.onclick = () => { fc.classList.toggle("flip"); flipped = fc.classList.contains("flip"); };
+    const fc = $("#fc"); fc.onclick = () => { fc.classList.toggle("flip"); flipped = fc.classList.contains("flip"); if (flipped) seen = true; };
     $("#fl").onclick = () => fc.click();
-    const nxt = k => { if (k !== null) { prog(k, c.id); if (k) known++; c.box = k ? Math.min(5, c.box + 1) : 0; } flipped = false; i++; draw(); };
+    const nxt = k => {
+      // 🧀 flipped the card (or knew it) and moved on = one cheese for the rat; skipping without flipping = it begs
+      if (seen || k === true) Rat.reward(); else if (k === false) Rat.beg();
+      if (k !== null) { saveProg(k, c.id); if (k) known++; c.box = k ? Math.min(5, c.box + 1) : 0; }
+      flipped = false; seen = false; i++; draw();
+    };
     $("#no").onclick = () => nxt(false); $("#yes").onclick = () => nxt(true);
     $("#oA").onchange = e => auto = e.target.checked; $("#oN").onchange = e => { onlyNew = e.target.checked; start(); }; $("#oF").onchange = e => { front = e.target.value; flipped = false; draw(); };
-    document.onkeydown = e => { if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return; if (e.code === "Space") { e.preventDefault(); fc.click(); } else if (e.key === "1") nxt(false); else if (e.key === "2") nxt(true); else if (e.key === "ArrowRight") nxt(null); else if (e.key === "ArrowLeft" && i > 0) { i--; flipped = false; draw(); } };
+    document.onkeydown = e => { if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") return; if (e.code === "Space") { e.preventDefault(); fc.click(); } else if (e.key === "1") nxt(false); else if (e.key === "2") nxt(true); else if (e.key === "ArrowRight") nxt(null); else if (e.key === "ArrowLeft" && i > 0) { i--; flipped = false; seen = false; draw(); } };
     if (auto && front === "nl") say(c.nl);
   };
   start();
@@ -315,7 +355,7 @@ async function libraryView() {
     $$("[data-l]").forEach(b => b.onclick = () => { lvl = b.dataset.l; draw(); });
     $$("[data-add]").forEach(b => b.onclick = async () => { const r = await api("/api/library/add", { json: { level: lvl, topic: b.dataset.add } }); toast(`Đã thêm ${r.added} từ`); deckView(r.deck_id); });
     $$("[data-view]").forEach(b => b.onclick = () => { const t = b.dataset.view; $("#topicBox").innerHTML = `<div class="card"><div class="row sp"><h3 style="margin:0">${esc(lvl)} · ${esc(t)}</h3><button class="b" id="rdAll">🔊 Đọc tất cả</button></div><table><tbody>${topics[t].map(w => `<tr><td>${spk(w.nl)}</td><td><b>${esc(w.nl)}</b></td><td>${esc(w.en)}</td><td>${w.example ? esc(w.example) + " " + spk(w.example) : ""}</td></tr>`).join("")}</tbody></table></div>`; $("#rdAll").onclick = async () => { for (const w of topics[t]) { await say(w.nl); await sleep(400); } }; $("#topicBox").scrollIntoView({ behavior: "smooth" }); });
-    $("#gGo").onclick = async () => { const topic = $("#gTopic").value.trim(); if (!topic) return toast("Nhập chủ đề"); $("#gGo").disabled = true; $("#gOut").innerHTML = '<div class="prog">AI đang tạo…</div>'; try { const r = await api("/api/library/generate", { json: { level: $("#gLvl").value, topic, n: +$("#gN").value } }); deckView(r.deck_id); } catch (e) { $("#gOut").innerHTML = `<div class="err">${esc(e.message)}</div>`; $("#gGo").disabled = false; } };
+    $("#gGo").onclick = async () => { const topic = $("#gTopic").value.trim(); if (!topic) return toast("Nhập chủ đề"); $("#gGo").disabled = true; $("#gOut").innerHTML = '<div class="prog">AI đang tạo… làm ơn chờ nha 🎡</div>'; Rat.busy(); try { const r = await api("/api/library/generate", { json: { level: $("#gLvl").value, topic, n: +$("#gN").value } }); Rat.finish(true); deckView(r.deck_id); } catch (e) { Rat.finish(false); $("#gOut").innerHTML = `<div class="err">${esc(e.message)}</div>`; $("#gGo").disabled = false; } };
   };
   draw();
 }
@@ -329,9 +369,10 @@ async function grammarView() {
     <div class="card"><h3>🎬 Từ video YouTube</h3><div class="row"><input id="yUrl" type="url" placeholder="https://www.youtube.com/watch?v=…" style="flex:1"><select id="yLang"><option value="vi">Giải thích: Tiếng Việt</option><option value="en">Giải thích: English</option></select><button class="b pri" id="yGo">Tạo note</button></div>
       <details><summary>YouTube không lấy được phụ đề? Dán transcript vào đây</summary><textarea id="yTx" placeholder="Dán toàn bộ transcript của video (YouTube → … → Hiện bản ghi âm)"></textarea></details><div id="yOut"></div></div>
     <div class="card"><h3>📖 Từ sách / giáo trình / slide</h3><div class="row"><select id="bDoc" style="min-width:220px"><option value="">— chọn tài liệu đã upload —</option>${docs.map(d => `<option value="${d.id}">${esc(d.name)}</option>`).join("")}</select><span class="kbd">hoặc</span><input id="bFile" type="file" accept=".pdf,.pptx,.docx,.txt,.md"></div>
-      <div class="row" style="margin-top:10px"><input id="bFocus" placeholder="Tập trung vào (tuỳ chọn): vd. werkwoorden, woordvolgorde" style="flex:1"><select id="bLang"><option value="vi">Tiếng Việt</option><option value="en">English</option></select><button class="b pri" id="bGo">Chia chương &amp; tạo note</button></div><div id="bOut"></div></div>
+      <div class="row" style="margin-top:10px"><input id="bFocus" placeholder="Tập trung vào (tuỳ chọn): vd. werkwoorden, woordvolgorde" style="flex:1"><select id="bLang"><option value="vi">Tiếng Việt</option><option value="en">English</option></select><button class="b pri" id="bGo">Chia chương &amp; tạo note</button></div>
+      <div class="kbd" style="margin-top:8px">⏱ Mỗi chương mất khoảng 10–30 giây (sách 20 chương ≈ 5–10 phút), tối đa 40 chương/lần. Nên upload <b>1–5 chương</b> mỗi lần cho nhanh. Trong lúc chờ, Chích Bông sẽ chạy bánh xe 🎡 – đừng đóng tab nha!</div><div id="bOut"></div></div>
     <h2>Ghi chú của bạn</h2><div id="noteList">${notes.map(n => `<div class="card row sp"><div><b>${esc(n.title)}</b><div class="kbd">${esc(n.source)} · ${new Date(n.created * 1000).toLocaleString()}</div></div><div class="row"><button class="b" data-open="${n.id}">Mở</button><a class="b" href="/api/notes/${n.id}/download?fmt=docx">⬇ .docx</a><a class="b" href="/api/notes/${n.id}/download">⬇ .md</a><button class="b danger" data-del="${n.id}">✕</button></div></div>`).join("") || '<p class="sub">Chưa có note.</p>'}</div>`;
-  const run = async (btn, out, starter) => { btn.disabled = true; out.innerHTML = '<div class="prog">Đang bắt đầu…</div>'; try { const { job } = await starter(); const r = await runJob(job, p => out.innerHTML = `<div class="prog">${esc(p)}</div>`); openNote(r.note_id); grammarView(); } catch (e) { out.innerHTML = `<div class="err">${esc(e.message)}</div>`; btn.disabled = false; } };
+  const run = async (btn, out, starter) => { btn.disabled = true; Rat.busy(); out.innerHTML = '<div class="prog">Đang bắt đầu… Làm ơn chờ nha, chích chòe! 🎡</div>'; try { const { job } = await starter(); const r = await runJob(job, p => out.innerHTML = `<div class="prog">${esc(p)}</div>`); openNote(r.note_id); grammarView(); } catch (e) { Rat.finish(false); out.innerHTML = `<div class="err">${esc(e.message)}</div>`; btn.disabled = false; } };
   $("#yGo").onclick = () => { const url = $("#yUrl").value.trim(), tx = $("#yTx").value.trim(); if (!url && !tx) return toast("Nhập link hoặc transcript"); run($("#yGo"), $("#yOut"), () => api("/api/grammar/youtube", { json: { url, transcript: tx, lang: $("#yLang").value } })); };
   $("#bGo").onclick = () => run($("#bGo"), $("#bOut"), async () => {
     let id = $("#bDoc").value; const f = $("#bFile").files[0];
@@ -435,9 +476,9 @@ async function docsView() {
   const go = $("#exGo");
   if (go) go.onclick = async () => {
     const ids = $$(".ex:checked").map(c => +c.value); if (!ids.length) return toast("Tick ít nhất một tài liệu");
-    Rat.wake(); go.disabled = true; $("#exOut").innerHTML = '<div class="prog">AI đang ra đề…</div>';
-    try { const r = await api("/api/exam", { json: { doc_ids: ids, n: +$("#exN").value, kind: $("#exK").value, focus: $("#exF").value } }); renderExam(r.questions, $("#exOut")); }
-    catch (e) { $("#exOut").innerHTML = `<div class="err">${esc(e.message)}</div>`; } go.disabled = false;
+    Rat.wake(); go.disabled = true; $("#exOut").innerHTML = '<div class="prog">AI đang ra đề… làm ơn chờ nha 🎡</div>'; Rat.busy();
+    try { const r = await api("/api/exam", { json: { doc_ids: ids, n: +$("#exN").value, kind: $("#exK").value, focus: $("#exF").value } }); Rat.finish(true); renderExam(r.questions, $("#exOut")); }
+    catch (e) { Rat.finish(false); $("#exOut").innerHTML = `<div class="err">${esc(e.message)}</div>`; } go.disabled = false;
   };
 }
 function renderExam(qs, el) {

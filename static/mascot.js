@@ -3,10 +3,13 @@
    Rat.reward()  -> correct answer: gets a food treat and eats it
    Rat.beg()     -> wrong answer: holds out its paws asking for food
    Rat.done()    -> session finished: heart hands, then falls asleep
-   Rat.wake()    -> new session starts: if asleep, wakes up and runs in its wheel */
+   Rat.wake()    -> new session starts: if asleep, wakes up and runs in its wheel
+   Rat.busy(msg) -> long task running: runs in its wheel and asks you to wait
+   Rat.finish(ok)-> long task finished (ok) or failed */
 const Rat = (() => {
-  const FOOD = ["🧀", "🍓", "🍪", "🥜", "🫐", "🍬", "🍌", "🥕"];
-  const PRAISE = ["Ngon quá! Goed zo! 🧀", "Thêm một miếng! Super! 💗", "Heerlijk! Bạn giỏi ghê ✨", "Nom nom… Prima! 🍓", "Đúng rồi! Lekker! 🍪"];
+  const NAME = "Chích Bông";
+  const YUM = ["Nom nom! 🧀", "Lekker! 🧀", "Goed zo! 🧀", "Heerlijk! 🧀", "Ngon quá! 🧀"];
+  const WAIT = ["Làm ơn chờ nha, chích chòe! 🎡", "Chích Bông đang chạy bánh xe, chờ xíu nha 🎡", "Đang làm nè, đừng đi đâu nha! 🐭💨", "Sắp xong rồi, chích chòe ơi! 🎡"];
   const BEG = ["Xin một miếng nữa… 🥺", "Thử lại đi mà, mình đói 🥺", "Bijna! Cố lên, cho mình ăn với 🥺"];
   const store = {
     get(k, d) { try { const v = localStorage.getItem("rat_" + k); return v === null ? d : JSON.parse(v); } catch (e) { return d; } },
@@ -54,13 +57,14 @@ const Rat = (() => {
     bubble = el.querySelector(".rat-bubble"); fx = el.querySelector(".rat-fx"); stashEl = el.querySelector(".rat-stash");
     el.querySelector(".rat-stage").onclick = () => sleeping ? wake() : pet();
     renderStash();
-    if (sleeping) { setState("sleep"); zzz(); } else { setState("idle"); talk("Hoi! Mình là Kaas 🐭 Học đúng từ nào là mình có quà!", 4000); }
+    if (sleeping) { setState("sleep"); zzz(); } else { setState("idle"); talk(`Hoi! Mình là ${NAME} 🐭 Lật thẻ hay tick tiến độ là mình được ăn phô mai 🧀`, 4500); }
   }
   function setState(s) { el.className = "rat " + s; }
-  function talk(msg, ms = 2400) { bubble.textContent = msg; bubble.classList.add("show"); clearTimeout(talk.t); talk.t = setTimeout(() => bubble.classList.remove("show"), ms); }
+  // ms = 0 keeps the bubble until the next message
+  function talk(msg, ms = 2400) { bubble.textContent = msg; bubble.classList.add("show"); clearTimeout(talk.t); if (ms) talk.t = setTimeout(() => bubble.classList.remove("show"), ms); }
   function later(ms, fn) { clearTimeout(timer); timer = setTimeout(fn, ms); }
   function sleepFlag(v) { sleeping = v; store.set("sleep", v); fx.querySelectorAll(".zzz").forEach(z => z.remove()); }
-  function renderStash() { stashEl.innerHTML = `<span class="pile">${pile.slice(-8).join("")}</span><b>${food}</b> quà`; }
+  function renderStash() { stashEl.innerHTML = `🧀 <b>${food}</b> cục`; stashEl.title = `${NAME} đã ăn ${food} cục phô mai`; }
   function spawn(cls, txt, dur) { const s = document.createElement("span"); s.className = cls; s.textContent = txt; fx.appendChild(s); setTimeout(() => s.remove(), dur); return s; }
   function zzz() { if (!sleeping) return; ["z", "Z", "Z"].forEach((t, i) => { const s = document.createElement("span"); s.className = "zzz"; s.textContent = t; s.style.animationDelay = i * .8 + "s"; fx.appendChild(s); }); }
   function hearts() { for (let i = 0; i < 5; i++) setTimeout(() => { const h = spawn("fly-heart", pick(["💗", "💖", "💕"]), 1800); h.style.left = 25 + Math.random() * 50 + "%"; }, i * 180); }
@@ -68,30 +72,48 @@ const Rat = (() => {
   function reward() {
     if (!el) return;
     if (sleeping) sleepFlag(false);
-    const f = pick(FOOD); food++; pile.push(f); pile = pile.slice(-20);
-    store.set("food", food); store.set("pile", pile); renderStash();
-    spawn("treat", f, 1300);
-    setState("eat"); talk(pick(PRAISE), 1800);
+    if (busyOn) busyOff();
+    food++; store.set("food", food); renderStash();
+    spawn("treat", "🧀", 1300);
+    setState("eat"); talk(`${pick(YUM)} ${NAME} ăn được ${food} cục phô mai rồi!`, 2000);
     later(1500, () => setState("idle"));
   }
   function beg() {
-    if (!el) return;
+    if (!el || busyOn) return;
     if (sleeping) sleepFlag(false);
     setState("beg"); talk(pick(BEG), 2200);
     later(2300, () => setState("idle"));
   }
   function done() {
-    if (!el) return;
+    if (!el || busyOn) return;
     setState("heart"); talk("Học xong rồi! Yêu bạn nhiều 💗", 2600); hearts();
     later(2800, () => { setState("sleep"); sleepFlag(true); zzz(); talk("Zzz… mình ngủ đợi bạn học tiếp nhé 💤", 3500); });
   }
   function wake() {
-    if (!el) return;
+    if (!el || busyOn) return;
     if (!sleeping) { setState("idle"); return; }
     sleepFlag(false); setState("wheel"); talk("Dậy rồi! Chạy vòng khởi động nào 🎡", 2600);
     later(2800, () => { setState("idle"); talk("Sẵn sàng! Học thôi 💪", 1800); });
   }
-  function pet() { setState("heart"); hearts(); talk(food ? `Cảm ơn ${food} món quà của bạn 💗` : "Học đúng từ đầu tiên để cho mình ăn nha!", 2200); later(1800, () => setState("idle")); }
+  function pet() { if (busyOn) return; setState("heart"); hearts(); talk(food ? `${NAME} đã ăn ${food} cục phô mai, cảm ơn bạn 💗` : "Lật thẻ đầu tiên để cho mình ăn phô mai nha 🧀", 2400); later(1800, () => setState("idle")); }
+
+  /* long task: keep running in the wheel and remind the user to wait */
+  let busyOn = false, busyTick = null;
+  function busy(msg) {
+    if (!el) return;
+    if (sleeping) sleepFlag(false);
+    clearTimeout(timer); busyOn = true; setState("wheel");
+    talk(msg || pick(WAIT), 0);
+    clearInterval(busyTick); busyTick = setInterval(() => talk(pick(WAIT), 0), 7000);
+  }
+  function busyOff() { busyOn = false; clearInterval(busyTick); }
+  function finish(ok = true) {
+    if (!el || !busyOn) return;
+    busyOff();
+    if (ok) { setState("heart"); hearts(); talk("Xong rồi nè! 🎉 Cảm ơn bạn đã chờ", 2600); }
+    else { setState("beg"); talk("Ui, có lỗi rồi… thử lại nha 🥺", 2600); }
+    later(2400, () => setState("idle"));
+  }
 
   /* Christmas snow */
   function snow() {
@@ -107,5 +129,5 @@ const Rat = (() => {
   }
 
   document.addEventListener("DOMContentLoaded", () => { snow(); mount(); });
-  return { reward, beg, done, wake };
+  return { reward, beg, done, wake, busy, finish };
 })();

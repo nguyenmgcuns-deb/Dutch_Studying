@@ -454,6 +454,14 @@ def deck_examples(did):
     return jsonify(job=start_job(job_examples, did, bool(j.get("overwrite")), str(j.get("level") or "A2")))
 
 
+@app.post("/api/cards/<int:cid>/box")
+def cards_set_box(cid):
+    """Set a card's progress directly (0-5), e.g. by clicking the progress dots."""
+    box = to_int((request.get_json(silent=True) or {}).get("box"), 0, 0, 5)
+    x("UPDATE cards SET box=? WHERE id=?", (box, cid))
+    return jsonify(ok=True, box=box)
+
+
 @app.post("/api/decks/<int:did>/reset")
 def deck_reset(did):
     x("UPDATE cards SET box=0 WHERE deck_id=?", (did,))
@@ -528,9 +536,25 @@ def translate_words(words, jid=None):
     return out
 
 
-def extract_vocab_from_text(text, jid=None, max_chunks=6):
+# Import limits (keep in sync with the note in static/app.js importPanel)
+MAX_WORDS = 300          # word-only lists: AI translates at most this many lines
+EXTRACT_CHUNK = 3500     # long text / web page / file: characters per AI call
+EXTRACT_PARTS = 6        # ... and at most this many calls (= ~21,000 characters)
+
+
+def add_note(jid, msg):
+    if jid and jid in JOBS:
+        JOBS[jid].setdefault("notes", []).append(msg)
+
+
+def extract_vocab_from_text(text, jid=None, max_chunks=EXTRACT_PARTS):
     items = []
-    chunks = chunk_text(text, 3500)[:max_chunks]
+    all_chunks = chunk_text(text, EXTRACT_CHUNK)
+    chunks = all_chunks[:max_chunks]
+    if len(all_chunks) > max_chunks:
+        used = sum(len(c) for c in chunks)
+        add_note(jid, f"Nguồn quá dài: chỉ đọc {used:,} / {len(text):,} ký tự đầu ({max_chunks}/{len(all_chunks)} phần). "
+                      "Hãy chia nhỏ (mỗi lần 1 bài / 1 chương) để lấy hết từ.")
     for i, c in enumerate(chunks, 1):
         if jid:
             prog(jid, f"Đang trích từ vựng phần {i}/{len(chunks)}…")
@@ -561,11 +585,15 @@ def smart_vocab(text, order, jid):
             nl, en = (a, b) if order == "nl-en" else (b, a)
             items.append({"nl": nl, "en": en, "example": ""})
         if singles:
-            items += translate_words(singles, jid)
+            if len(singles) > MAX_WORDS:
+                add_note(jid, f"Chỉ dịch {MAX_WORDS} / {len(singles)} từ lẻ đầu tiên.")
+            items += translate_words(singles[:MAX_WORDS], jid)
         return items
     lines = [l.strip() for l in text.splitlines() if l.strip()]
     if len(lines) >= 3 and sum(len(l) for l in lines) / len(lines) < 30:
-        return translate_words(lines[:300], jid)
+        if len(lines) > MAX_WORDS:
+            add_note(jid, f"Danh sách có {len(lines)} từ: chỉ dịch {MAX_WORDS} từ đầu. Hãy import phần còn lại ở lần sau.")
+        return translate_words(lines[:MAX_WORDS], jid)
     return extract_vocab_from_text(text, jid)
 
 
@@ -595,7 +623,7 @@ def job_import(jid, deck_name, deck_id, text, url, doc_id, order):
     for it in items:
         x("INSERT INTO cards(deck_id,nl,en,example,created) VALUES(?,?,?,?,?)",
           (deck_id, it["nl"].strip(), it["en"].strip(), (it.get("example") or "").strip(), time.time()))
-    return {"deck_id": deck_id, "added": len(items)}
+    return {"deck_id": deck_id, "added": len(items), "notes": JOBS.get(jid, {}).get("notes", [])}
 
 
 @app.post("/api/vocab/import")
@@ -871,10 +899,17 @@ def job_book(jid, doc_id, lang, focus):
     d = q("SELECT name,text FROM docs WHERE id=?", (int(doc_id),), one=True)
     if not d:
         raise LLMError("Không tìm thấy tài liệu")
-    segs = split_chapters(d["text"])[:40]
-    parts = []
+    all_segs = split_chapters(d["text"])
+    segs = all_segs[:40]
+    if len(all_segs) > 40:
+        add_note(jid, f"Sách có {len(all_segs)} phần: chỉ note 40 phần đầu.")
+    parts, t0 = [], time.time()
     for i, (title, body) in enumerate(segs, 1):
-        prog(jid, f"Đang note chương {i}/{len(segs)}: {title[:50]}")
+        eta = ""
+        if i > 1:  # average time per finished chapter -> remaining estimate
+            left = (time.time() - t0) / (i - 1) * (len(segs) - i + 1)
+            eta = f" · còn khoảng {max(1, round(left / 60))} phút" if left >= 60 else f" · còn khoảng {int(left)} giây"
+        prog(jid, f"Đang note chương {i}/{len(segs)}: {title[:50]}{eta}")
         subs = chunk_text(body, 9000)[:4]
         sec = [notes_for_chunk(lang, "textbook chapter", f"{d['name']} - {title}"
                                + (f" (focus: {focus})" if focus else ""), s) for s in subs]
