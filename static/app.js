@@ -176,7 +176,7 @@ async function deckView(id) {
   const d = await api("/api/decks/" + id);
   tabs.vocab.current = id;
   view.innerHTML = `
-    <div class="row sp"><div><button class="b" id="back">← Các bộ thẻ</button></div><div class="row"><button class="b" id="ren">✎ Đổi tên</button><button class="b" id="rst">↺ Đặt lại tiến độ</button><button class="b" id="csv">⬇ CSV</button><button class="b danger" id="del">🗑 Xoá bộ</button></div></div>
+    <div class="row sp"><div><button class="b" id="back">← Các bộ thẻ</button></div><div class="row"><button class="b" id="ren">✎ Đổi tên</button><button class="b" id="rst">↺ Đặt lại tiến độ</button><button class="b" id="exs" title="AI viết câu ví dụ ngắn, thông dụng">✨ Tạo câu ví dụ</button><button class="b" id="csv">⬇ CSV</button><button class="b danger" id="del">🗑 Xoá bộ</button></div></div>
     <h1 style="margin-top:14px">${esc(d.name)}</h1><p class="sub">${d.cards.length} thẻ · đã thuộc ${d.cards.filter(c => c.box >= 2).length}</p>
     <div class="row" style="margin-bottom:16px">
       <button class="b pri" data-mode="flash">🃏 Flashcards</button><button class="b pri" data-mode="mcq">✅ Trắc nghiệm</button>
@@ -187,6 +187,18 @@ async function deckView(id) {
   $("#ren").onclick = async () => { const n = prompt("Tên mới:", d.name); if (n) { await api("/api/decks/" + id, { method: "PATCH", json: { name: n } }); deckView(id); } };
   $("#rst").onclick = async () => { if (confirm("Đặt lại tiến độ về 0?")) { await api(`/api/decks/${id}/reset`, { method: "POST" }); deckView(id); } };
   $("#del").onclick = async () => { if (confirm("Xoá bộ thẻ này?")) { await api("/api/decks/" + id, { method: "DELETE" }); go("vocab"); } };
+  $("#exs").onclick = async () => {
+    const missing = d.cards.filter(c => !(c.example || "").trim()).length;
+    if (!d.cards.length) return toast("Bộ thẻ trống");
+    let overwrite = false;
+    if (!missing) { if (!confirm("Thẻ nào cũng đã có ví dụ. Viết lại TẤT CẢ câu ví dụ cho dễ và thông dụng hơn?")) return; overwrite = true; }
+    else if (missing < d.cards.length) overwrite = confirm(`${missing} thẻ chưa có ví dụ.
+OK = viết lại tất cả ${d.cards.length} thẻ · Cancel = chỉ điền ${missing} thẻ còn trống`);
+    const lv = (d.name.match(/\b(A1|A2|B1|B2)\b/) || [])[1] || "A2";
+    const btn = $("#exs"); btn.disabled = true; btn.textContent = "Đang viết…";
+    try { const { job } = await api(`/api/decks/${id}/examples`, { json: { overwrite, level: lv } }); const r = await runJob(job, p => btn.textContent = p); toast(`Đã viết ${r.updated} câu ví dụ`); deckView(id); }
+    catch (e) { toast(e.message); btn.disabled = false; btn.textContent = "✨ Tạo câu ví dụ"; }
+  };
   $("#csv").onclick = () => { const t = d.cards.map(c => [c.nl, c.en, c.example].map(v => '"' + (v || "").replace(/"/g, '""') + '"').join(",")).join("\n"); const a = document.createElement("a"); a.href = URL.createObjectURL(new Blob(["﻿" + t], { type: "text/csv" })); a.download = d.name + ".csv"; a.click(); };
   $("#nAdd").onclick = async () => { const nl = $("#nNl").value, en = $("#nEn").value; if (!nl.trim() || !en.trim()) return toast("Cần nhập cả hai ô"); await api(`/api/decks/${id}/cards`, { json: { nl, en, example: $("#nEx").value } }); deckView(id); };
   $("#nTr").onclick = async () => { const nl = $("#nNl").value.trim(); if (!nl) return toast("Nhập từ Hà Lan trước"); $("#nTr").disabled = true; try { const r = await api("/api/translate", { json: { words: [nl] } }); const it = r.items[0]; $("#nNl").value = it.nl; $("#nEn").value = it.en; $("#nEx").value = it.example || ""; } catch (e) { toast(e.message); } $("#nTr").disabled = false; };

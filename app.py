@@ -403,6 +403,42 @@ def cards_progress(cid):
     return jsonify(ok=True)
 
 
+def job_examples(jid, did, overwrite, level):
+    cards = q("SELECT id,nl,en,example FROM cards WHERE deck_id=? ORDER BY id", (did,))
+    todo = [c for c in cards if overwrite or not (c["example"] or "").strip()]
+    if not todo:
+        return {"updated": 0}
+    updated = 0
+    for i in range(0, len(todo), 25):
+        batch = todo[i:i + 25]
+        prog(jid, f"Đang viết câu ví dụ {min(i + 25, len(todo))}/{len(todo)}…")
+        lines = "\n".join(f"{k + 1}. {c['nl']} = {c['en']}" for k, c in enumerate(batch))
+        msg = [
+            {"role": "system", "content": "You are a friendly Dutch teacher writing flashcards. Return ONLY JSON."},
+            {"role": "user", "content": (
+                "Write one example sentence for each numbered Dutch word below (the English meaning is given so you "
+                "use the right sense). " + example_rule(level) + "\nJSON: {\"items\":[{\"i\":1,\"example\":\"\"}]} "
+                "with one item per number.\n\n" + lines)},
+        ]
+        data = parse_json(llm(msg, temperature=0.3, json_mode=True))
+        for it in data.get("items") or [] if isinstance(data, dict) else []:
+            if not isinstance(it, dict):
+                continue
+            k, ex = to_int(it.get("i"), 0, -1, 10 ** 6), it.get("example")  # no clamping: bad index = skip
+            if 1 <= k <= len(batch) and isinstance(ex, str) and ex.strip():
+                x("UPDATE cards SET example=? WHERE id=?", (ex.strip(), batch[k - 1]["id"]))
+                updated += 1
+    return {"updated": updated}
+
+
+@app.post("/api/decks/<int:did>/examples")
+def deck_examples(did):
+    if not q("SELECT id FROM decks WHERE id=?", (did,), one=True):
+        return jsonify(error="not found"), 404
+    j = request.get_json(silent=True) or {}
+    return jsonify(job=start_job(job_examples, did, bool(j.get("overwrite")), str(j.get("level") or "A2")))
+
+
 @app.post("/api/decks/<int:did>/reset")
 def deck_reset(did):
     x("UPDATE cards SET box=0 WHERE deck_id=?", (did,))
@@ -440,6 +476,22 @@ def valid_items(data):
     return out
 
 
+def example_rule(level="A2"):
+    """One shared definition of a good flashcard example sentence, used by every vocab prompt."""
+    lvl = level if level in ("A1", "A2", "B1", "B2") else "A2"
+    hard = lvl in ("B1", "B2")
+    return (
+        "EXAMPLE SENTENCE RULES ('example'): exactly ONE Dutch sentence that people really say in everyday life "
+        "(at home, in a shop, at work or school, with friends, on the phone, in the street). "
+        + (f"Level {lvl}: natural spoken Dutch, max 12 words, a subordinate clause is fine. " if hard else
+           f"Level {lvl}: 4-9 words, present tense (or a very common perfect tense), common words only, "
+           "simple main-clause word order. ")
+        + "Use the target word naturally and in a normal form; the sentence must make its meaning clear. "
+        "Prefer 'ik', 'je', 'we' and daily situations. No names, no rare words, no idioms, no textbook-style or "
+        "artificial sentences, no definitions. Correct Dutch with correct de/het and verb forms, ending in . ? or !"
+    )
+
+
 def translate_words(words, jid=None):
     """Dutch words/phrases -> [{nl,en,example}] using the LLM, batched."""
     out = []
@@ -450,8 +502,8 @@ def translate_words(words, jid=None):
         msg = [
             {"role": "system", "content": "You are a Dutch-English dictionary. Return ONLY JSON."},
             {"role": "user", "content": (
-                "For each Dutch word or phrase below give a concise English translation and one short, simple Dutch "
-                "example sentence. Keep the Dutch word as given, but if it is a noun without its article add 'de' or "
+                "For each Dutch word or phrase below give a concise English translation and one example sentence. "
+                + example_rule() + "\nKeep the Dutch word as given, but if it is a noun without its article add 'de' or "
                 "'het'. If an item is not Dutch (e.g. English), translate it to Dutch as 'nl' and keep the original as "
                 "'en'. Output JSON: {\"items\":[{\"nl\":\"\",\"en\":\"\",\"example\":\"\"}]} in the same order.\n\n"
                 + "\n".join(batch))},
@@ -471,8 +523,8 @@ def extract_vocab_from_text(text, jid=None, max_chunks=6):
             {"role": "system", "content": "You extract Dutch vocabulary for language learners. Return ONLY JSON."},
             {"role": "user", "content": (
                 "From the material below, extract the useful Dutch vocabulary (words and short phrases a learner "
-                "should study; nouns with de/het). Give an English translation and a short Dutch example (use the "
-                "material's own sentence if possible). Skip names, numbers and duplicates. Max 40 items. JSON: "
+                "should study; nouns with de/het). Give an English translation and an example sentence (you may reuse "
+                "the material's own sentence only if it already follows the rules). " + example_rule() + "\nSkip names, numbers and duplicates. Max 40 items. JSON: "
                 "{\"items\":[{\"nl\":\"\",\"en\":\"\",\"example\":\"\"}]}\n\nMATERIAL:\n" + c)},
         ]
         data = parse_json(llm(msg, temperature=0.1, json_mode=True))
@@ -581,7 +633,8 @@ def library_generate():
         {"role": "system", "content": "You are a Dutch teacher. Return ONLY JSON."},
         {"role": "user", "content": (
             f"Give {n} useful Dutch vocabulary items at CEFR level {level} for the topic '{topic}'. Nouns with de/het. "
-            "Include a short Dutch example sentence. JSON: {\"items\":[{\"nl\":\"\",\"en\":\"\",\"example\":\"\"}]}")},
+            "Each item has an example sentence. "
+            + example_rule(level) + "\nJSON: {\"items\":[{\"nl\":\"\",\"en\":\"\",\"example\":\"\"}]}")},
     ]
     try:
         items = parse_json(llm(msg, temperature=0.5, json_mode=True)).get("items", [])

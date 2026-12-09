@@ -235,3 +235,25 @@ def test_tts(client, monkeypatch):
     client.get("/api/tts?t=Hoi&v=evil-voice&r=999")  # unknown voice -> default, rate clamped
     assert calls[-1] == ("Hoi", "nl-NL-FennaNeural", "+50%")
     assert client.get("/api/tts?t=").status_code == 400
+
+
+# ------------------------------------------------------------------ example sentences
+def test_deck_examples(client, mod, monkeypatch):
+    did = client.post("/api/decks", json={"name": "A1 · Eten"}).get_json()["id"]
+    client.post(f"/api/decks/{did}/cards", json={"cards": [
+        {"nl": "het brood", "en": "bread"}, {"nl": "de melk", "en": "milk", "example": "Oud voorbeeld."}]})
+    prompts = []
+
+    def fake(messages, **kw):
+        prompts.append(messages[-1]["content"])
+        return json.dumps({"items": [{"i": 1, "example": "Ik eet brood bij het ontbijt."},
+                                     {"i": 2, "example": "Wil je melk in je koffie?"}, {"i": 99, "example": "x"}, "junk"]})
+    monkeypatch.setattr(mod, "llm", fake)
+    j = wait_job(client, client.post(f"/api/decks/{did}/examples", json={"level": "A1"}).get_json()["job"])
+    assert j["status"] == "done" and j["result"]["updated"] == 1  # only the empty card is filled
+    assert "Level A1" in prompts[0] and "het brood" in prompts[0] and "de melk" not in prompts[0]
+    ex = {c["nl"]: c["example"] for c in client.get(f"/api/decks/{did}").get_json()["cards"]}
+    assert ex == {"het brood": "Ik eet brood bij het ontbijt.", "de melk": "Oud voorbeeld."}
+    j = wait_job(client, client.post(f"/api/decks/{did}/examples", json={"overwrite": True}).get_json()["job"])
+    assert j["result"]["updated"] == 2
+    assert client.post("/api/decks/999/examples", json={}).status_code == 404
