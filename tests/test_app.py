@@ -414,3 +414,68 @@ def test_extraction_merges_verb_forms(mod, monkeypatch):
         {"nl": "de man", "en": "man"}, {"nl": "de vrouw", "en": "woman"}]}))
     items = mod.extract_vocab_from_text("Ik begrijp je niet. De man en de vrouw.")
     assert [i["nl"] for i in items] == ["begrijpen", "de man", "de vrouw"]
+
+
+# ------------------------------------------------------------------ Groq 413: request too large for the TPM limit
+class _Resp:
+    def __init__(self, code, data):
+        self.status_code, self._d = code, data
+        self.text = json.dumps(data)
+        self.headers = {}
+        self.ok = code < 400
+
+    def json(self):
+        return self._d
+
+
+TOO_LARGE = {"error": {"message": "Request too large for model `openai/gpt-oss-120b` on tokens per minute (TPM): "
+                                  "Limit 8000, Requested 11169, please reduce your message size and try again."}}
+
+
+@pytest.mark.parametrize("code", [413, 429])
+def test_too_large_fails_fast_without_retries(mod, monkeypatch, code):
+    calls = []
+    monkeypatch.setattr(mod.requests, "post", lambda *a, **k: calls.append(1) or _Resp(code, TOO_LARGE))
+    monkeypatch.setattr(mod.time, "sleep", lambda s: (_ for _ in ()).throw(AssertionError("must not wait/retry")))
+    with pytest.raises(mod.InputTooLarge) as e:
+        mod.llm([{"role": "user", "content": "x"}])
+    assert len(calls) == 1 and "8000" in str(e.value) and "11169" in str(e.value)
+
+
+def test_normal_rate_limit_still_waits_and_retries(mod, monkeypatch):
+    seq = [_Resp(429, {"error": {"message": "Rate limit reached. Please try again in 1.5s."}}),
+           _Resp(200, {"choices": [{"message": {"content": "ok"}}]})]
+    waits = []
+    monkeypatch.setattr(mod.requests, "post", lambda *a, **k: seq.pop(0))
+    monkeypatch.setattr(mod.time, "sleep", waits.append)
+    assert mod.llm([{"role": "user", "content": "x"}]) == "ok" and waits == [2.0]
+
+
+def test_grammar_note_splits_text_that_is_too_large(mod, monkeypatch):
+    sizes = []
+
+    def fake(messages, **kw):
+        n = len(messages[-1]["content"])
+        sizes.append(n)
+        if n > 3000:
+            raise mod.InputTooLarge("too large")
+        return f"notes({n})"
+    monkeypatch.setattr(mod, "llm", fake)
+    text = "Ik ben student. Jij bent docent. " * 300          # ~9,900 characters
+    out = mod.notes_for_chunk("vi", "textbook chapter", "t", text)
+    assert out.count("notes(") == 4 and all(s <= 3000 for s in sizes if f"notes({s})" in out)
+    assert sum(int(x.split(")")[0]) for x in out.split("notes(")[1:]) >= len(text) - 10   # nothing lost
+
+
+def test_overview_shrinks_until_it_fits(mod, monkeypatch):
+    seen = []
+
+    def fake(messages, **kw):
+        seen.append(len(messages[-1]["content"]))
+        if seen[-1] > 3000:
+            raise mod.InputTooLarge("too large")
+        return "## Tóm tắt nhanh"
+    monkeypatch.setattr(mod, "llm", fake)
+    jid = mod.start_job(lambda j: None)
+    md = mod.assemble("T", ["x" * 20000], "vi", jid)
+    assert md.startswith("# T") and "Tóm tắt nhanh" in md and len(seen) >= 2

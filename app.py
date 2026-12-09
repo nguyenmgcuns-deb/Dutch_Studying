@@ -123,6 +123,25 @@ class LLMError(Exception):
     pass
 
 
+class InputTooLarge(LLMError):
+    """The text sent is bigger than the provider's tokens-per-minute limit (Groq HTTP 413). Retrying the same
+    request can never work: the caller must send less text (e.g. split it)."""
+
+
+def _tpm_numbers(text):
+    """Groq body '... tokens per minute (TPM): Limit 8000, Requested 11169 ...' -> (8000, 11169).
+    Measured on Groq: 'Requested' counts only the prompt, max_tokens does not change it."""
+    m = re.search(r"Limit\s+(\d+),\s*Requested\s+(\d+)", text or "")
+    return (int(m.group(1)), int(m.group(2))) if m else (None, None)
+
+
+def _too_large(r):
+    if r.status_code == 413:
+        return True
+    limit, requested = _tpm_numbers(r.text) if r.status_code == 429 else (None, None)
+    return bool(limit and requested and requested > limit)
+
+
 # Providers retire models (Groq removed llama-3.3-70b-versatile). If the configured model is gone, the app
 # picks the first available model from these lists instead of failing.
 TEXT_FALLBACKS = ["openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b"]
@@ -190,6 +209,11 @@ def llm(messages, temperature=0.4, json_mode=False, max_tokens=4096, model=None)
             last = str(e)
             time.sleep(2 * (attempt + 1))
             continue
+        if _too_large(r):
+            limit, requested = _tpm_numbers(r.text)
+            raise InputTooLarge(
+                f"Đoạn văn bản quá dài cho giới hạn {limit or '?'} token/phút của gói Groq miễn phí "
+                f"(cần {requested or '?'} token). Hãy chia nhỏ tài liệu / video rồi thử lại.")
         if r.status_code == 429:
             # rate limit (free tier: tokens per minute). Wait exactly as long as the provider asks.
             last = f"{r.status_code}: {r.text[:200]}"
@@ -935,7 +959,7 @@ def exam():
     except (TypeError, ValueError):
         return jsonify(error="doc_ids không hợp lệ"), 400
     focus = j.get("focus", "")
-    material = retrieve(doc_ids, focus, k=6, maxchars=9000)
+    material = retrieve(doc_ids, focus, k=4, maxchars=5000)
     if not material:
         return jsonify(error="Hãy chọn ít nhất một tài liệu."), 400
     kinds = {"mcq": "multiple-choice only", "fill": "fill-in-the-blank only", "mixed": "a mix of multiple-choice and fill-in-the-blank"}[kind if kind in ("mcq", "fill", "mixed") else "mixed"]
@@ -950,7 +974,11 @@ def exam():
             "('answer' for mcq is the index of the correct option.)\n\nMATERIAL:\n" + material)},
     ]
     try:
-        data = parse_json(llm(msg, temperature=0.4, json_mode=True, max_tokens=6000))
+        try:
+            data = parse_json(llm(msg, temperature=0.4, json_mode=True, max_tokens=4000))
+        except InputTooLarge:
+            msg[-1]["content"] = msg[-1]["content"].replace(material, material[:2500])
+            data = parse_json(llm(msg, temperature=0.4, json_mode=True, max_tokens=4000))
     except LLMError as e:
         return jsonify(error=str(e)), 502
     return jsonify(questions=clean_questions(data.get("questions", [])))
@@ -1004,9 +1032,26 @@ def grammar_prompt(lang, kind, title):
     )
 
 
-def notes_for_chunk(lang, kind, title, text):
-    return llm([{"role": "system", "content": grammar_prompt(lang, kind, title)},
-                {"role": "user", "content": text}], temperature=0.2, max_tokens=4000)
+def notes_for_chunk(lang, kind, title, text, depth=0):
+    """Notes for one piece of text. If the piece is too big for the per-minute token limit, split it in half
+    at a sentence end and note each half (at most 3 levels deep)."""
+    try:
+        return llm([{"role": "system", "content": grammar_prompt(lang, kind, title)},
+                    {"role": "user", "content": text}], temperature=0.2, max_tokens=3500)
+    except InputTooLarge:
+        if depth >= 3 or len(text) < 800:
+            raise
+        a, b = split_half(text)
+        return (notes_for_chunk(lang, kind, title, a, depth + 1) + "\n\n"
+                + notes_for_chunk(lang, kind, title, b, depth + 1))
+
+
+def split_half(text):
+    """Split near the middle, preferably after a sentence ('. ') or a paragraph."""
+    mid = len(text) // 2
+    cut = max(text.rfind("\n", 0, mid), text.rfind(". ", 0, mid))
+    cut = cut + 1 if cut > len(text) // 4 else mid
+    return text[:cut].strip(), text[cut:].strip()
 
 
 def yt_id(url):
@@ -1058,11 +1103,18 @@ def assemble(title, parts, lang, jid):
     prog(jid, "Đang viết phần tóm tắt tổng quan…")
     body = "\n\n".join(parts)
     h_sum, h_check = ("Quick summary", "Review checklist") if lang == "en" else ("Tóm tắt nhanh", "Checklist ôn tập")
-    summary = llm([
-        {"role": "system", "content": f"You are a Dutch teacher. Write in {LANGS.get(lang,'Vietnamese')}."},
-        {"role": "user", "content": "Based on these detailed Dutch grammar notes, write a short Markdown overview: "
-         f"'## {h_sum}' (5-8 bullets of the key points) and '## {h_check}' (5 self-test questions). "
-         "Do not repeat the full notes.\n\n" + body[:14000]}], temperature=0.2, max_tokens=1200)
+    summary, size = "", 7000   # Vietnamese text uses many tokens: ~7,000 characters fit the free tier
+    while not summary:
+        try:
+            summary = llm([
+                {"role": "system", "content": f"You are a Dutch teacher. Write in {LANGS.get(lang,'Vietnamese')}."},
+                {"role": "user", "content": "Based on these detailed Dutch grammar notes, write a short Markdown "
+                 f"overview: '## {h_sum}' (5-8 bullets of the key points) and '## {h_check}' (5 self-test "
+                 "questions). Do not repeat the full notes.\n\n" + body[:size]}], temperature=0.2, max_tokens=1200)
+        except InputTooLarge:
+            if size <= 1500:
+                raise
+            size //= 2
     return f"# {title}\n\n{summary}\n\n---\n\n{body}\n"
 
 
@@ -1074,7 +1126,7 @@ def job_youtube(jid, url, transcript, lang):
             raise LLMError("Link YouTube không hợp lệ")
         prog(jid, "Đang lấy phụ đề video…")
         transcript = fetch_transcript(vid)
-    chunks = chunk_text(re.sub(r"\s+", " ", transcript).replace(". ", ".\n\n"), 8000)[:12]
+    chunks = chunk_text(re.sub(r"\s+", " ", transcript).replace(". ", ".\n\n"), 4500)[:20]
     parts = []
     for i, c in enumerate(chunks, 1):
         prog(jid, f"Đang tạo note phần {i}/{len(chunks)}…")
@@ -1118,7 +1170,7 @@ def job_book(jid, doc_id, lang, focus):
             left = (time.time() - t0) / (i - 1) * (len(segs) - i + 1)
             eta = f" · còn khoảng {max(1, round(left / 60))} phút" if left >= 60 else f" · còn khoảng {int(left)} giây"
         prog(jid, f"Đang note chương {i}/{len(segs)}: {title[:50]}{eta}")
-        subs = chunk_text(body, 9000)[:4]
+        subs = chunk_text(body, 5000)[:6]
         sec = [notes_for_chunk(lang, "textbook chapter", f"{d['name']} - {title}"
                                + (f" (focus: {focus})" if focus else ""), s) for s in subs]
         parts.append(f"## {title}\n\n" + "\n\n".join(sec))
@@ -1326,6 +1378,7 @@ def speak_feedback():
     if not any(m["role"] == "user" for m in msgs):
         return jsonify(error="Chưa có câu trả lời nào của bạn để chấm."), 400
     transcript = "\n".join(("LEARNER: " if m["role"] == "user" else "EXAMINER: ") + m["content"] for m in msgs)
+    transcript = transcript[-9000:]  # keep the latest part of very long sessions (token limit)
     lang = LANGS.get(j.get("lang", "vi"), "Vietnamese")
     msg = [
         {"role": "system", "content": "You are a strict but kind Dutch examiner and teacher. Return ONLY JSON."},
