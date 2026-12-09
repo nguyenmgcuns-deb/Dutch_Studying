@@ -6,6 +6,10 @@
 <title>Leer Nederlands – Học tiếng Hà Lan</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='33' fill='%23AE1C28'/><rect y='33' width='100' height='34' fill='%23fff'/><rect y='67' width='100' height='33' fill='%2321468B'/></svg>">
 <link rel="stylesheet" href="/style.css">
+<script>/* set the theme before first paint (no flash): saved choice, else the OS setting */
+(function () { var t = null; try { t = localStorage.getItem("theme"); } catch (e) {}
+  if (t !== "dark" && t !== "light") t = window.matchMedia && matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
+  document.documentElement.setAttribute("data-theme", t); })();</script>
 </head>
 <body>
 <header class="top">
@@ -13,6 +17,7 @@
     <div class="brand"><span class="flag"><i></i><i></i><i></i></span> Leer Nederlands <small>🎄 Kerst</small></div>
     <div class="tools">
       <div id="llmstatus" class="llm"></div>
+      <button id="themeBtn" class="theme" type="button" title="Chuyển sáng / tối" aria-label="Chuyển chế độ sáng tối">🌙</button>
       <select id="voiceSel" class="voice" title="Giọng đọc tiếng Hà Lan"><option>🔊 …</option></select>
     </div>
   </div>

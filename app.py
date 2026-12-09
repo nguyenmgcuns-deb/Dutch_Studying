@@ -147,6 +147,19 @@ def _replacement(model, vision):
     return None
 
 
+def retry_after(r):
+    """Seconds to wait after a 429: Retry-After header, else 'try again in 1m2.5s / 12.3s / 450ms' in the body."""
+    try:
+        return float(r.headers.get("retry-after"))
+    except (TypeError, ValueError):
+        pass
+    m = re.search(r"try again in (?:(\d+)m)?([\d.]+)(ms|s)", r.text or "")
+    if not m:
+        return None
+    secs = float(m.group(2)) / (1000 if m.group(3) == "ms" else 1)
+    return secs + 60 * int(m.group(1) or 0)
+
+
 def active_model(model):
     return _MODEL_SWAP.get(model, model)
 
@@ -165,7 +178,7 @@ def llm(messages, temperature=0.4, json_mode=False, max_tokens=4096, model=None)
     if json_mode:
         body["response_format"] = {"type": "json_object"}
     last = ""
-    for attempt in range(4):
+    for attempt in range(7):
         try:
             r = requests.post(
                 LLM_BASE + "/chat/completions",
@@ -177,7 +190,12 @@ def llm(messages, temperature=0.4, json_mode=False, max_tokens=4096, model=None)
             last = str(e)
             time.sleep(2 * (attempt + 1))
             continue
-        if r.status_code == 429 or r.status_code >= 500:
+        if r.status_code == 429:
+            # rate limit (free tier: tokens per minute). Wait exactly as long as the provider asks.
+            last = f"{r.status_code}: {r.text[:200]}"
+            time.sleep(min(retry_after(r) or 5 * (attempt + 1), 65) + 0.5)
+            continue
+        if r.status_code >= 500:
             last = f"{r.status_code}: {r.text[:200]}"
             time.sleep(5 * (attempt + 1))
             continue
@@ -248,13 +266,79 @@ def job_get(jid):
 
 
 # --------------------------------------------------------------------------- text extraction / chunking
-def extract_text(filename, data):
+OCR_MAX_PAGES = 40
+IMAGE_EXTS = ("png", "jpg", "jpeg", "webp")
+OCR_PROMPT = ("Transcribe ALL text on this page exactly as written, in reading order (any language: Dutch, "
+              "Vietnamese, English...). Keep tables as Markdown tables and headings as Markdown headings. "
+              "Skip browser headers/footers such as dates, URLs and page numbers. Output only the text.")
+
+
+def ocr_image(jpeg):
+    """Read the text in a page image with the vision model (for scanned / 'Print to PDF' files)."""
+    import base64
+
+    url = "data:image/jpeg;base64," + base64.b64encode(jpeg).decode()
+    return llm([{"role": "user", "content": [{"type": "text", "text": OCR_PROMPT},
+                                              {"type": "image_url", "image_url": {"url": url}}]}],
+               temperature=0, max_tokens=2000, model=LLM_VISION_MODEL).strip()
+
+
+def image_to_jpeg(data):
+    import pymupdf
+
+    pix = pymupdf.Pixmap(data)
+    if pix.alpha or pix.n > 3:
+        pix = pymupdf.Pixmap(pymupdf.csRGB, pix)
+    return pix.tobytes("jpeg", jpg_quality=85)
+
+
+def _blank_pages(doc):
+    """Pages without a text layer (scans, 'Microsoft Print to PDF' output)."""
+    return [i for i, p in enumerate(doc) if len((p.get_text() or "").strip()) < 20]
+
+
+def pages_to_ocr(filename, data):
+    """How many page images this upload needs the AI to read (0 = plain text extraction is enough)."""
+    ext = filename.lower().rsplit(".", 1)[-1] if "." in filename else ""
+    if ext in IMAGE_EXTS:
+        return 1
+    if ext == "pdf":
+        import pymupdf
+
+        try:
+            return min(len(_blank_pages(pymupdf.open(stream=data, filetype="pdf"))), OCR_MAX_PAGES)
+        except Exception:  # noqa: BLE001  (broken PDF: let extract_text report it)
+            return 0
+    return 0
+
+
+def pdf_text(data, progress=None):
+    """Text of every page; pages with no text layer are OCR'd one by one (the free tier allows ~3 pages/minute,
+    llm() waits as long as the provider asks when the limit is hit)."""
+    import pymupdf
+
+    doc = pymupdf.open(stream=data, filetype="pdf")
+    texts = [p.get_text() or "" for p in doc]
+    blank = _blank_pages(doc)[:OCR_MAX_PAGES]
+    if blank and not LLM_KEY:
+        raise LLMError("PDF này là ảnh (không có lớp chữ). Cần GROQ_API_KEY để AI đọc chữ trên ảnh (OCR).")
+    for k, i in enumerate(blank, 1):
+        if progress:
+            progress(f"AI đang đọc chữ trên trang {i + 1} ({k}/{len(blank)} trang ảnh)…")
+        texts[i] = ocr_image(doc[i].get_pixmap(dpi=110).tobytes("jpeg", jpg_quality=80))
+    return "\n\n".join(f"--- Trang {i + 1} ---\n{t.strip()}" for i, t in enumerate(texts) if t.strip())
+
+
+def extract_text(filename, data, progress=None):
     ext = filename.lower().rsplit(".", 1)[-1] if "." in filename else ""
     if ext == "pdf":
-        from pypdf import PdfReader
-
-        reader = PdfReader(io.BytesIO(data))
-        return "\n\n".join((p.extract_text() or "") for p in reader.pages)
+        return pdf_text(data, progress)
+    if ext in IMAGE_EXTS:
+        if not LLM_KEY:
+            raise LLMError("Cần GROQ_API_KEY để AI đọc chữ trên ảnh.")
+        if progress:
+            progress("AI đang đọc chữ trên ảnh…")
+        return ocr_image(image_to_jpeg(data))
     if ext == "pptx":
         from pptx import Presentation
 
@@ -341,16 +425,32 @@ def docs_upload():
     f = request.files.get("file")
     if not f:
         return jsonify(error="Thiếu file"), 400
+    data = f.read()
+    n_ocr = pages_to_ocr(f.filename, data)
+    if n_ocr:
+        # image pages: the AI reads them one by one (can take minutes) -> background job the browser polls
+        if not LLM_KEY:
+            return jsonify(error="File này là ảnh / PDF dạng ảnh. Cần GROQ_API_KEY để AI đọc chữ (OCR)."), 400
+        return jsonify(job=start_job(job_upload, f.filename, data), ocr_pages=n_ocr)
     try:
-        text = extract_text(f.filename, f.read())
+        return jsonify(save_doc(f.filename, extract_text(f.filename, data)))
+    except LLMError as e:
+        return jsonify(error=str(e)), 400
     except Exception as e:  # noqa: BLE001
         return jsonify(error=f"Không đọc được file: {e}"), 400
+
+
+def save_doc(filename, text):
     if len(text.strip()) < 20:
-        return jsonify(error="File không có text đọc được (PDF scan? hãy dùng bản có text hoặc OCR trước)."), 400
-    kind = f.filename.rsplit(".", 1)[-1].lower() if "." in f.filename else "txt"
+        raise LLMError("Không tìm thấy chữ nào trong file (kể cả khi AI đọc ảnh). Hãy kiểm tra file có nội dung chữ rõ ràng.")
+    kind = filename.rsplit(".", 1)[-1].lower() if "." in filename else "txt"
     did = x("INSERT INTO docs(name,kind,text,chars,created) VALUES(?,?,?,?,?)",
-            (f.filename, kind, text, len(text), time.time()))
-    return jsonify(id=did, name=f.filename, chars=len(text))
+            (filename, kind, text, len(text), time.time()))
+    return {"id": did, "name": filename, "chars": len(text)}
+
+
+def job_upload(jid, filename, data):
+    return save_doc(filename, extract_text(filename, data, lambda m: prog(jid, m)))
 
 
 @app.get("/api/docs")
@@ -603,19 +703,85 @@ def extract_vocab_from_text(text, jid=None, max_chunks=EXTRACT_PARTS):
             {"role": "system", "content": "You extract Dutch vocabulary for language learners. Return ONLY JSON."},
             {"role": "user", "content": (
                 "From the material below, extract the useful Dutch vocabulary (words and short phrases a learner "
-                "should study; nouns with de/het). Give an English translation and an example sentence (you may reuse "
-                "the material's own sentence only if it already follows the rules). " + example_rule() + "\nSkip names, numbers and duplicates. Max 40 items. JSON: "
+                "should study). STRICT RULES: only words/phrases that literally appear in the material - never add "
+                "related words that are not in it; 'nl' = the dictionary form in lowercase: EVERY noun with its "
+                "article ('de tijd', 'het geld', 'de naam' - never just 'tijd'), verbs in the infinitive ('begrijpen', "
+                "not 'begrijp'/'begrijpt'; 'ben/bent/is' -> one item 'zijn'), adjectives in the base form; useful "
+                "fixed phrases may stay as phrases ('hoe gaat het?'); 'en' = only the English meaning (no article "
+                "notes, no '(de)'); each word only once. "
+                "Give an example sentence that uses the word exactly as written in 'nl' (you may reuse the "
+                "material's own sentence only if it already follows the rules). " + example_rule()
+                + "\nSkip names, numbers and grammar terms. Max 40 items. JSON: "
                 "{\"items\":[{\"nl\":\"\",\"en\":\"\",\"example\":\"\"}]}\n\nMATERIAL:\n" + c)},
         ]
         data = parse_json(llm(msg, temperature=0.1, json_mode=True))
-        items += valid_items(data)
-    seen, uniq = set(), []
+        items += [fix_article(it) for it in valid_items(data)]
+    source = text.lower()
+    seen, by_meaning, uniq, invented = set(), {}, [], 0
     for it in items:
-        k = it["nl"].lower()
-        if k not in seen:
+        k = vocab_key(it["nl"])
+        if not in_source(k, source):
+            invented += 1  # the model added a word that is not in the material
+            continue
+        if k in seen:
+            continue
+        # parts of the text are read separately, so the same verb can come back as 'begrijp' and 'begrijpen':
+        # same meaning + same stem = one card, keeping the infinitive
+        mk = meaning_key(it["en"])
+        prev = by_meaning.get(mk)
+        if prev is not None and same_stem(uniq[prev]["nl"], it["nl"]):
+            if it["nl"].endswith("en") and not uniq[prev]["nl"].endswith("en"):
+                uniq[prev] = it
             seen.add(k)
-            uniq.append(it)
+            continue
+        seen.add(k)
+        by_meaning.setdefault(mk, len(uniq))
+        uniq.append(it)
+    if invented:
+        app.logger.info("vocab extraction: dropped %d words not found in the source", invented)
     return uniq
+
+
+ARTICLE_RE = re.compile(r"^(de|het|een|'t)\s+", re.I)
+
+
+def vocab_key(nl):
+    """'De koffie' / 'koffie' / 'pas op!' -> 'koffie' / 'koffie' / 'pas op' (for duplicates and source checks)."""
+    return re.sub(r"[^\w\s'-]", "", ARTICLE_RE.sub("", nl.strip().lower())).strip()
+
+
+def meaning_key(en):
+    return re.sub(r"\(.*?\)|\b(to|the|a|an)\b|[^a-z ]", " ", en.lower()).split().__str__()
+
+
+def same_stem(a, b):
+    a, b = vocab_key(a), vocab_key(b)
+    n = max(3, min(len(a), len(b)) - 2)
+    return a[:n] == b[:n]
+
+
+def in_source(key, source_lower):
+    """Is this word really in the material? Compares word stems, so the infinitive 'begrijpen' still matches
+    'begrijp' in the text, while an invented 'tafel' does not."""
+    if not key:
+        return False
+    if key in source_lower:
+        return True
+    words = [w for w in key.split() if len(w) >= 3]
+    return bool(words) and all(w[:max(3, len(w) - 3)] in source_lower for w in words)
+
+
+def fix_article(it):
+    """Models sometimes write 'tijd' + 'time (de)': move the article to the Dutch side. Also 'Begrijpen' -> lowercase."""
+    nl = it["nl"]
+    if len(nl) > 1 and nl[0].isupper() and nl[1:] == nl[1:].lower():
+        it = dict(it, nl=nl[0].lower() + nl[1:])
+    m = re.search(r"\s*\((de|het)\)\s*", it["en"], re.I)
+    if m:
+        it = dict(it, en=(it["en"][:m.start()] + " " + it["en"][m.end():]).strip())
+        if not ARTICLE_RE.match(it["nl"]):
+            it["nl"] = m.group(1).lower() + " " + it["nl"]
+    return it
 
 
 def smart_vocab(text, order, jid):
@@ -987,6 +1153,38 @@ def notes_list():
 def notes_get(nid):
     n = q("SELECT * FROM notes WHERE id=?", (nid,), one=True)
     return jsonify(n) if n else (jsonify(error="not found"), 404)
+
+
+def job_note_vocab(jid, nid, deck_id):
+    n = q("SELECT title,md FROM notes WHERE id=?", (nid,), one=True)
+    if not n:
+        raise LLMError("Không tìm thấy note")
+    items = extract_vocab_from_text(n["md"], jid)
+    if not items:
+        raise LLMError("Không tìm thấy từ vựng nào trong note này.")
+    if deck_id and q("SELECT id FROM decks WHERE id=?", (deck_id,), one=True):
+        have = {r["nl"].lower() for r in q("SELECT nl FROM cards WHERE deck_id=?", (deck_id,))}
+    else:
+        deck_id, have = x("INSERT INTO decks(name,created) VALUES(?,?)", (n["title"][:80], time.time())), set()
+    added = 0
+    for it in items:
+        if it["nl"].lower() in have:
+            continue  # already in this deck
+        have.add(it["nl"].lower())
+        x("INSERT INTO cards(deck_id,nl,en,example,created) VALUES(?,?,?,?,?)",
+          (deck_id, it["nl"], it["en"], it.get("example") or "", time.time()))
+        added += 1
+    return {"deck_id": deck_id, "added": added, "skipped": len(items) - added,
+            "notes": JOBS.get(jid, {}).get("notes", [])}
+
+
+@app.post("/api/notes/<int:nid>/vocab")
+def notes_vocab(nid):
+    """Turn the vocabulary of a grammar note into flashcards (new deck, or an existing one)."""
+    if not q("SELECT id FROM notes WHERE id=?", (nid,), one=True):
+        return jsonify(error="not found"), 404
+    deck_id = to_int((request.get_json(silent=True) or {}).get("deck_id"), 0, 0, 10 ** 9)
+    return jsonify(job=start_job(job_note_vocab, nid, deck_id))
 
 
 @app.delete("/api/notes/<int:nid>")

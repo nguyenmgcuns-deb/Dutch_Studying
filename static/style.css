@@ -1,5 +1,10 @@
 :root{--bg:#fff4f8;--card:#fff;--ink:#3b1d2c;--mute:#8d6a7b;--line:#f8cfe0;--accent:#e64980;--accent2:#a61e4d;--green:#2b8a3e;--gold:#ffd43b;--ok:#2f9e44;--bad:#c92a2a;--soft:#ffe3ee;--r:16px}
-@media (prefers-color-scheme:dark){:root{--bg:#1f0f18;--card:#2b1623;--ink:#fde8f1;--mute:#c79db0;--line:#4d2640;--soft:#3a1a2c;--accent:#f06595;--accent2:#f783ac}}
+/* dark theme: chosen with the 🌙/☀️ button (first visit follows the OS setting) */
+:root[data-theme="dark"]{color-scheme:dark;--bg:#1f0f18;--card:#2b1623;--ink:#fde8f1;--mute:#c79db0;--line:#4d2640;--soft:#3a1a2c;--accent:#f06595;--accent2:#f783ac}
+:root{color-scheme:light}
+.theme{border:1px solid var(--line);background:var(--card);color:var(--ink);width:34px;height:34px;border-radius:50%;cursor:pointer;font-size:16px;line-height:1;display:inline-flex;align-items:center;justify-content:center;transition:transform .2s}
+.theme:hover{border-color:var(--accent);transform:rotate(20deg)}
+body{transition:background-color .25s,color .25s}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg) radial-gradient(circle at 10% 0%,rgba(255,182,212,.35),transparent 40%) fixed;color:var(--ink);font:16px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
 .top{background:var(--card);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:5}
@@ -24,7 +29,7 @@ nav button.on{background:var(--accent);color:#fff;box-shadow:0 4px 12px rgba(230
 .voice{font-size:13px;padding:5px 8px;border-radius:999px;max-width:200px;background:var(--card)}
 .llm{font-size:12px;color:var(--mute);background:var(--soft);padding:5px 10px;border-radius:999px;white-space:nowrap}
 .llm.bad{color:var(--bad);background:#fff0f0;font-weight:600}
-@media (prefers-color-scheme:dark){.llm.bad{background:#3a1d1d}}
+:root[data-theme="dark"] .llm.bad{background:#3a1d1d}
 main{max-width:1080px;margin:0 auto;padding:22px 18px 80px}
 h1{font-size:26px;margin:0 0 4px}h2{font-size:20px;margin:22px 0 10px}h3{margin:14px 0 6px}
 .sub{color:var(--mute);margin:0 0 18px}
@@ -60,7 +65,7 @@ td.pg{white-space:nowrap;width:1%}
 .spk:hover{background:var(--accent);filter:none}
 .prog{background:var(--soft);border:1px dashed var(--accent);padding:10px 14px;border-radius:10px;margin:10px 0}
 .err{background:#fff0f0;color:var(--bad);border:1px solid #f3b6b6;padding:10px 14px;border-radius:10px;margin:10px 0;white-space:pre-wrap}
-@media (prefers-color-scheme:dark){.err{background:#3a1d1d;border-color:#7a3333}}
+:root[data-theme="dark"] .err{background:#3a1d1d;border-color:#7a3333}
 .modal{position:fixed;inset:0;background:rgba(10,12,18,.6);display:flex;align-items:flex-start;justify-content:center;padding:30px 12px;overflow:auto;z-index:20}
 .modal.hidden,.toast.hidden,.hidden{display:none}
 .modal-box{background:var(--card);border-radius:18px;width:min(760px,100%);padding:24px;position:relative;border:1px solid var(--line)}
@@ -106,7 +111,7 @@ h1::after{content:" ❄";color:var(--accent);font-size:.7em}
 .card{box-shadow:0 1px 0 var(--line)}.deck:hover{box-shadow:0 8px 22px rgba(230,73,128,.18)}
 .snow{position:fixed;inset:0;pointer-events:none;z-index:1;overflow:hidden}
 .snow i{position:absolute;top:-30px;color:#ffb3cf;font-style:normal;animation:fall linear infinite}
-@media (prefers-color-scheme:dark){.snow i{color:#ffd6e7}}
+:root[data-theme="dark"] .snow i{color:#ffd6e7}
 @keyframes fall{to{transform:translate(40px,110vh) rotate(360deg)}}
 main{position:relative;z-index:2}.top{z-index:6}
 /* ===== Dumbo rat ===== */

@@ -292,7 +292,7 @@ def test_set_box_directly(client):
 
 
 def test_import_limit_notes(client, mod, monkeypatch):
-    monkeypatch.setattr(mod, "llm", fake_llm({"items": [{"nl": "het woord", "en": "word"}]}))
+    monkeypatch.setattr(mod, "llm", fake_llm({"items": [{"nl": "de taal", "en": "language"}]}))
     words = "\n".join(f"woord{i}" for i in range(350))
     j = wait_job(client, client.post("/api/vocab/import", json={"text": words}).get_json()["job"])
     assert j["status"] == "done" and any("300" in n for n in j["result"]["notes"])
@@ -331,3 +331,86 @@ def test_llm_switches_when_model_retired(mod, monkeypatch):
     n = len(sent)
     mod.llm([{"role": "user", "content": "nog eens"}])   # remembered: no second failing call
     assert len(sent) == n + 1
+
+
+# ------------------------------------------------------------------ OCR + note -> vocab
+def _image_only_pdf():
+    import pymupdf
+
+    img = pymupdf.Pixmap(pymupdf.csRGB, pymupdf.IRect(0, 0, 60, 60), False)
+    img.set_rect(img.irect, (255, 200, 220))
+    doc = pymupdf.open()
+    for _ in range(2):
+        doc.new_page().insert_image(pymupdf.Rect(50, 50, 300, 300), pixmap=img)
+    text_page = doc.new_page()
+    text_page.insert_text((72, 72), "Hoofdstuk 3: het werkwoord zijn in de tegenwoordige tijd")
+    return doc.tobytes()
+
+
+def types_ns(d):
+    import types
+    return types.SimpleNamespace(**d)
+
+
+def test_retry_after_parsing(mod):
+    class R:
+        def __init__(self, h, t):
+            self.headers, self.text = h, t
+    assert mod.retry_after(R({"retry-after": "7"}, "")) == 7
+    assert mod.retry_after(R({}, "Please try again in 1m2.5s.")) == 62.5
+    assert mod.retry_after(R({}, "Please try again in 450ms.")) == 0.45
+    assert mod.retry_after(R({}, "nothing")) is None
+
+
+def test_image_pdf_is_ocrd(client, mod, monkeypatch):
+    seen = []
+    monkeypatch.setattr(mod, "ocr_image", lambda jpeg: seen.append(jpeg[:2]) or "Les 1: ik ben, jij bent, hij is.")
+    r = client.post("/api/docs/upload", data={"file": (io.BytesIO(_image_only_pdf()), "print.pdf")},
+                    content_type="multipart/form-data")
+    assert r.status_code == 200 and r.get_json()["ocr_pages"] == 2   # image pages -> background job
+    j = wait_job(client, r.get_json()["job"])
+    assert j["status"] == "done", j
+    r = types_ns(j["result"])
+    assert len(seen) == 2 and all(s == b"\xff\xd8" for s in seen)  # only the 2 image pages, sent as JPEG
+    prev = client.get(f"/api/docs/{r.id}").get_json()["preview"]
+    assert "ik ben, jij bent" in prev and "Hoofdstuk 3" in prev
+
+
+def test_image_pdf_without_key_explains(client, mod, monkeypatch):
+    monkeypatch.setattr(mod, "LLM_KEY", "")
+    r = client.post("/api/docs/upload", data={"file": (io.BytesIO(_image_only_pdf()), "print.pdf")},
+                    content_type="multipart/form-data")
+    assert r.status_code == 400 and "GROQ_API_KEY" in r.get_json()["error"]
+
+
+def test_note_vocab_to_new_and_existing_deck(client, mod, monkeypatch):
+    nid = mod.x("INSERT INTO notes(title,source,md,created) VALUES(?,?,?,?)",
+                ("Easy Dutch 1", "yt", "## Woorden\n| hallo | hello |\n| de naam | name |", time.time()))
+    monkeypatch.setattr(mod, "llm", fake_llm({"items": [{"nl": "hallo", "en": "hello", "example": "Hallo!"},
+                                                         {"nl": "de naam", "en": "name", "example": "Wat is je naam?"}]}))
+    j = wait_job(client, client.post(f"/api/notes/{nid}/vocab", json={}).get_json()["job"])
+    assert j["status"] == "done" and j["result"]["added"] == 2
+    did = j["result"]["deck_id"]
+    assert client.get(f"/api/decks/{did}").get_json()["name"] == "Easy Dutch 1"
+    j = wait_job(client, client.post(f"/api/notes/{nid}/vocab", json={"deck_id": did}).get_json()["job"])
+    assert j["result"]["added"] == 0 and j["result"]["skipped"] == 2   # no duplicates in the same deck
+    assert client.post("/api/notes/999/vocab", json={}).status_code == 404
+
+
+def test_extraction_drops_invented_words_and_fixes_articles(client, mod, monkeypatch):
+    text = "Ik heb geen tijd. Wil je koffie? De koffie is warm. Pas op!"
+    monkeypatch.setattr(mod, "llm", fake_llm({"items": [
+        {"nl": "tijd", "en": "time (de)", "example": "Ik heb geen tijd."},     # article in the wrong field
+        {"nl": "koffie", "en": "coffee"}, {"nl": "de koffie", "en": "coffee"},  # duplicate
+        {"nl": "de tafel", "en": "table"},                                     # not in the text: invented
+        {"nl": "pas op!", "en": "watch out!"}]}))
+    items = mod.extract_vocab_from_text(text)
+    assert [(i["nl"], i["en"]) for i in items] == [("de tijd", "time"), ("koffie", "coffee"), ("pas op!", "watch out!")]
+
+
+def test_extraction_merges_verb_forms(mod, monkeypatch):
+    monkeypatch.setattr(mod, "llm", fake_llm({"items": [
+        {"nl": "begrijp", "en": "to understand"}, {"nl": "begrijpen", "en": "understand"},
+        {"nl": "de man", "en": "man"}, {"nl": "de vrouw", "en": "woman"}]}))
+    items = mod.extract_vocab_from_text("Ik begrijp je niet. De man en de vrouw.")
+    assert [i["nl"] for i in items] == ["begrijpen", "de man", "de vrouw"]

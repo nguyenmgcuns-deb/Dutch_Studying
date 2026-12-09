@@ -31,6 +31,15 @@ async function runJob(id, onProg) {
     }
   } catch (e) { Rat.finish(false); throw e; }
 }
+/* Upload a document. Image-only PDFs / photos come back as a background OCR job (~20 s per page on a free key). */
+async function uploadDoc(file, onProg) {
+  const fd = new FormData(); fd.append("file", file);
+  onProg && onProg(`Đang tải ${file.name} lên…`);
+  const r = await api("/api/docs/upload", { method: "POST", body: fd });
+  if (!r.job) return r;
+  onProg && onProg(`${file.name}: ${r.ocr_pages} trang là ảnh → AI đọc chữ (~20 giây/trang)…`);
+  return runJob(r.job, onProg);
+}
 function openModal(html) { $("#modalBody").innerHTML = html; $("#modal").classList.remove("hidden"); }
 function closeModal() { $("#modal").classList.add("hidden"); $("#modalBody").innerHTML = ""; stopSpeech(); document.onkeydown = null; }
 $("#modalClose").onclick = closeModal;
@@ -85,6 +94,10 @@ function voicePicker() {
   sel.onchange = () => { ttsVoice = sel.value; localStorage.setItem("ttsVoice", ttsVoice); say("Hallo! Ik ben je Nederlandse lerares."); };
 }
 voicePicker();
+/* light / dark toggle (choice is remembered) */
+function themeSync() { const dark = document.documentElement.dataset.theme === "dark"; const b = $("#themeBtn"); if (b) { b.textContent = dark ? "☀️" : "🌙"; b.title = dark ? "Chuyển sang nền sáng" : "Chuyển sang nền tối"; } }
+$("#themeBtn").onclick = () => { const t = document.documentElement.dataset.theme === "dark" ? "light" : "dark"; document.documentElement.dataset.theme = t; try { localStorage.setItem("theme", t); } catch (e) { /* private mode */ } themeSync(); };
+themeSync();
 const spk = t => `<button class="spk" data-say="${esc(t)}" title="Nghe">🔊</button>`;
 document.addEventListener("click", e => { const b = e.target.closest("[data-say]"); if (b) { e.stopPropagation(); say(b.dataset.say); } });
 
@@ -152,7 +165,7 @@ async function vocabView() {
 function importPanel() {
   const box = $("#impBox");
   if (box.innerHTML) { box.innerHTML = ""; return; }
-  box.innerHTML = `<div class="card"><div class="tabs" id="impTabs"><button class="chip on" data-m="text">Dán text</button><button class="chip" data-m="url">Link</button><button class="chip" data-m="file">File (PDF/PPTX/DOCX/TXT/CSV)</button></div>
+  box.innerHTML = `<div class="card"><div class="tabs" id="impTabs"><button class="chip on" data-m="text">Dán text</button><button class="chip" data-m="url">Link</button><button class="chip" data-m="file">File (PDF/PPTX/DOCX/TXT/CSV/ảnh)</button></div>
     <div class="row" style="margin-bottom:10px"><label class="f">Tên bộ thẻ<input id="impName" placeholder="vd. Hoofdstuk 3"></label>
     <label class="f">Nếu mỗi dòng là một cặp<select id="impOrder"><option value="nl-en">Hà Lan ⇒ Anh (huis = house)</option><option value="en-nl">Anh ⇒ Hà Lan (house = huis)</option></select></label></div>
     <div id="impIn"></div><div id="impEst" class="kbd" style="margin:6px 0"></div>
@@ -163,7 +176,7 @@ function importPanel() {
     </ul><p>Nhiều hơn mức nên dùng thì phần thừa <b>bị cắt</b> và chờ lâu hơn; key Groq miễn phí còn có thể bị giới hạn tốc độ (app tự thử lại). Hãy chia nhỏ để lấy đủ từ.</p></details>
     <button class="b pri" id="impGo">Import</button><div id="impOut"></div></div>`;
   let mode = "text";
-  let draw = () => { $("#impIn").innerHTML = mode === "text" ? '<textarea id="impText" placeholder="huis = house&#10;de fiets&#10;het brood&#10;…"></textarea>' : mode === "url" ? '<input id="impUrl" type="url" style="width:100%" placeholder="https://… (trang web, file .txt/.csv công khai)">' : '<input id="impFile" type="file" accept=".pdf,.pptx,.docx,.txt,.csv,.md,.tsv">'; };
+  let draw = () => { $("#impIn").innerHTML = mode === "text" ? '<textarea id="impText" placeholder="huis = house&#10;de fiets&#10;het brood&#10;…"></textarea>' : mode === "url" ? '<input id="impUrl" type="url" style="width:100%" placeholder="https://… (trang web, file .txt/.csv công khai)">' : '<input id="impFile" type="file" accept=".pdf,.pptx,.docx,.txt,.csv,.md,.tsv,.png,.jpg,.jpeg,.webp">'; };
   const estimate = () => {
     const el = $("#impEst"), t = $("#impText"); if (!el) return;
     if (!t) { el.textContent = mode === "url" ? "Link: AI đọc tối đa ~21.000 ký tự đầu của trang." : "File: nên ≤ 1 chương; AI đọc tối đa ~21.000 ký tự đầu."; return; }
@@ -186,8 +199,7 @@ function importPanel() {
       const body = { deck_name: $("#impName").value.trim(), order: $("#impOrder").value };
       if (mode === "text") body.text = $("#impText").value; else if (mode === "url") body.url = $("#impUrl").value.trim();
       else {
-        const f = $("#impFile").files[0]; if (!f) throw new Error("Chưa chọn file"); const fd = new FormData(); fd.append("file", f);
-        out.innerHTML = '<div class="prog">Đang tải file lên…</div>'; const up = await api("/api/docs/upload", { method: "POST", body: fd }); body.doc_id = up.id; body.deck_name = body.deck_name || f.name.replace(/\.\w+$/, "");
+        const f = $("#impFile").files[0]; if (!f) throw new Error("Chưa chọn file"); const up = await uploadDoc(f, p => out.innerHTML = `<div class="prog">${esc(p)}</div>`); body.doc_id = up.id; body.deck_name = body.deck_name || f.name.replace(/\.\w+$/, "");
       }
       const { job } = await api("/api/vocab/import", { json: body });
       const res = await runJob(job, p => out.innerHTML = `<div class="prog">${esc(p)}</div>`);
@@ -368,24 +380,47 @@ async function grammarView() {
   view.innerHTML = `<h1>Note ngữ pháp</h1><p class="sub">Dán link YouTube → note ngữ pháp đầy đủ; chọn sách/giáo trình → note theo từng chương.</p>
     <div class="card"><h3>🎬 Từ video YouTube</h3><div class="row"><input id="yUrl" type="url" placeholder="https://www.youtube.com/watch?v=…" style="flex:1"><select id="yLang"><option value="vi">Giải thích: Tiếng Việt</option><option value="en">Giải thích: English</option></select><button class="b pri" id="yGo">Tạo note</button></div>
       <details><summary>YouTube không lấy được phụ đề? Dán transcript vào đây</summary><textarea id="yTx" placeholder="Dán toàn bộ transcript của video (YouTube → … → Hiện bản ghi âm)"></textarea></details><div id="yOut"></div></div>
-    <div class="card"><h3>📖 Từ sách / giáo trình / slide</h3><div class="row"><select id="bDoc" style="min-width:220px"><option value="">— chọn tài liệu đã upload —</option>${docs.map(d => `<option value="${d.id}">${esc(d.name)}</option>`).join("")}</select><span class="kbd">hoặc</span><input id="bFile" type="file" accept=".pdf,.pptx,.docx,.txt,.md"></div>
+    <div class="card"><h3>📖 Từ sách / giáo trình / slide</h3><div class="row"><select id="bDoc" style="min-width:220px"><option value="">— chọn tài liệu đã upload —</option>${docs.map(d => `<option value="${d.id}">${esc(d.name)}</option>`).join("")}</select><span class="kbd">hoặc</span><input id="bFile" type="file" accept=".pdf,.pptx,.docx,.txt,.md,.png,.jpg,.jpeg,.webp"></div>
       <div class="row" style="margin-top:10px"><input id="bFocus" placeholder="Tập trung vào (tuỳ chọn): vd. werkwoorden, woordvolgorde" style="flex:1"><select id="bLang"><option value="vi">Tiếng Việt</option><option value="en">English</option></select><button class="b pri" id="bGo">Chia chương &amp; tạo note</button></div>
       <div class="kbd" style="margin-top:8px">⏱ Mỗi chương mất khoảng 10–30 giây (sách 20 chương ≈ 5–10 phút), tối đa 40 chương/lần. Nên upload <b>1–5 chương</b> mỗi lần cho nhanh. Trong lúc chờ, Chích Bông sẽ chạy bánh xe 🎡 – đừng đóng tab nha!</div><div id="bOut"></div></div>
-    <h2>Ghi chú của bạn</h2><div id="noteList">${notes.map(n => `<div class="card row sp"><div><b>${esc(n.title)}</b><div class="kbd">${esc(n.source)} · ${new Date(n.created * 1000).toLocaleString()}</div></div><div class="row"><button class="b" data-open="${n.id}">Mở</button><a class="b" href="/api/notes/${n.id}/download?fmt=docx">⬇ .docx</a><a class="b" href="/api/notes/${n.id}/download">⬇ .md</a><button class="b danger" data-del="${n.id}">✕</button></div></div>`).join("") || '<p class="sub">Chưa có note.</p>'}</div>`;
+    <h2>Ghi chú của bạn</h2><div id="noteList">${notes.map(n => `<div class="card row sp"><div><b>${esc(n.title)}</b><div class="kbd">${esc(n.source)} · ${new Date(n.created * 1000).toLocaleString()}</div></div><div class="row"><button class="b" data-open="${n.id}">Mở</button><button class="b" data-vocab="${n.id}" title="Đưa từ vựng trong note vào bộ thẻ">📇 Thêm vào từ vựng</button><a class="b" href="/api/notes/${n.id}/download?fmt=docx">⬇ .docx</a><a class="b" href="/api/notes/${n.id}/download">⬇ .md</a><button class="b danger" data-del="${n.id}">✕</button></div></div>`).join("") || '<p class="sub">Chưa có note.</p>'}</div>`;
   const run = async (btn, out, starter) => { btn.disabled = true; Rat.busy(); out.innerHTML = '<div class="prog">Đang bắt đầu… Làm ơn chờ nha, chích chòe! 🎡</div>'; try { const { job } = await starter(); const r = await runJob(job, p => out.innerHTML = `<div class="prog">${esc(p)}</div>`); openNote(r.note_id); grammarView(); } catch (e) { Rat.finish(false); out.innerHTML = `<div class="err">${esc(e.message)}</div>`; btn.disabled = false; } };
   $("#yGo").onclick = () => { const url = $("#yUrl").value.trim(), tx = $("#yTx").value.trim(); if (!url && !tx) return toast("Nhập link hoặc transcript"); run($("#yGo"), $("#yOut"), () => api("/api/grammar/youtube", { json: { url, transcript: tx, lang: $("#yLang").value } })); };
   $("#bGo").onclick = () => run($("#bGo"), $("#bOut"), async () => {
     let id = $("#bDoc").value; const f = $("#bFile").files[0];
-    if (f) { const fd = new FormData(); fd.append("file", f); $("#bOut").innerHTML = '<div class="prog">Đang tải file lên…</div>'; id = (await api("/api/docs/upload", { method: "POST", body: fd })).id; }
+    if (f) id = (await uploadDoc(f, p => $("#bOut").innerHTML = `<div class="prog">${esc(p)}</div>`)).id;
     if (!id) throw new Error("Chọn tài liệu hoặc upload file");
     return api("/api/grammar/book", { json: { doc_id: id, lang: $("#bLang").value, focus: $("#bFocus").value } });
   });
   $$("[data-open]").forEach(b => b.onclick = () => openNote(+b.dataset.open));
+  $$("[data-vocab]").forEach(b => b.onclick = () => openNote(+b.dataset.vocab, true));
   $$("[data-del]").forEach(b => b.onclick = async () => { if (confirm("Xoá note?")) { await api("/api/notes/" + b.dataset.del, { method: "DELETE" }); grammarView(); } });
 }
-async function openNote(id) {
+async function openNote(id, toVocab = false) {
   const n = await api("/api/notes/" + id);
-  openModal(`<div class="row noprint" style="margin-bottom:10px"><a class="b" href="/api/notes/${id}/download?fmt=docx">⬇ .docx</a><a class="b" href="/api/notes/${id}/download">⬇ .md</a><button class="b" onclick="window.print()">🖨 In / lưu PDF</button></div><div class="md">${md(n.md)}</div>`);
+  openModal(`<div class="row noprint" style="margin-bottom:10px"><button class="b pri" id="nvBtn">📇 Thêm từ vựng vào bộ thẻ</button><a class="b" href="/api/notes/${id}/download?fmt=docx">⬇ .docx</a><a class="b" href="/api/notes/${id}/download">⬇ .md</a><button class="b" onclick="window.print()">🖨 In / lưu PDF</button></div><div id="nvBox" class="noprint"></div><div class="md">${md(n.md)}</div>`);
+  $("#nvBtn").onclick = () => noteVocabPanel(id, n.title);
+  if (toVocab) noteVocabPanel(id, n.title);
+}
+/* Pick a deck (new or existing) and let the AI pull the note's vocabulary into flashcards. */
+async function noteVocabPanel(id, title) {
+  const box = $("#nvBox");
+  if (box.innerHTML) { box.innerHTML = ""; return; }
+  const decks = await api("/api/decks");
+  box.innerHTML = `<div class="card"><b>📇 Đưa từ vựng trong note này vào bộ thẻ</b><p class="kbd" style="margin:4px 0 10px">AI đọc note, lấy từ/cụm từ nên học (kèm de/het, nghĩa tiếng Anh, câu ví dụ). Từ đã có trong bộ thẻ sẽ được bỏ qua.</p>
+    <div class="row"><select id="nvDeck" style="min-width:240px"><option value="0">＋ Bộ thẻ mới: ${esc(title.slice(0, 50))}</option>${decks.map(d => `<option value="${d.id}">${esc(d.name)} (${d.n} thẻ)</option>`).join("")}</select><button class="b pri" id="nvGo">Thêm vào</button></div><div id="nvOut"></div></div>`;
+  $("#nvGo").onclick = async () => {
+    const btn = $("#nvGo"), out = $("#nvOut");
+    btn.disabled = true;
+    try {
+      const { job } = await api(`/api/notes/${id}/vocab`, { json: { deck_id: +$("#nvDeck").value } });
+      const r = await runJob(job, p => out.innerHTML = `<div class="prog">${esc(p)}</div>`);
+      for (let k = 0; k < Math.min(r.added, 5); k++) setTimeout(() => Rat.reward(), k * 450);
+      out.innerHTML = `<div class="prog" style="border-color:var(--ok)">✓ Đã thêm <b>${r.added}</b> từ${r.skipped ? ` (bỏ qua ${r.skipped} từ đã có)` : ""}. <button class="b pri" id="nvOpen">Mở bộ thẻ →</button></div>`;
+      $("#nvOpen").onclick = () => { closeModal(); go("vocab"); deckView(r.deck_id); };
+    } catch (e) { out.innerHTML = `<div class="err">${esc(e.message)}</div>`; }
+    btn.disabled = false;
+  };
 }
 
 /* =====================================================================
@@ -460,7 +495,7 @@ async function speakView() {
 async function docsView() {
   const docs = await api("/api/docs");
   view.innerHTML = `<h1>Tài liệu &amp; đề thi</h1><p class="sub">Upload sách, PDF, PowerPoint, Word của giảng viên. Mọi tính năng AI (note, luyện nói, đề kiểm tra) có thể bám theo các tài liệu này.</p>
-    <div class="drop" id="drop">Kéo thả file vào đây hoặc bấm để chọn<br><span class="kbd">PDF · PPTX · DOCX · TXT · MD · CSV (PDF scan không có text sẽ không đọc được)</span><input type="file" id="fIn" multiple hidden accept=".pdf,.pptx,.docx,.txt,.md,.csv"></div><div id="upSt"></div>
+    <div class="drop" id="drop">Kéo thả file vào đây hoặc bấm để chọn<br><span class="kbd">PDF · PPTX · DOCX · TXT · MD · CSV · ảnh (PNG/JPG). PDF scan / PDF dạng ảnh được AI đọc chữ tự động (~20 giây/trang với key miễn phí, tối đa 40 trang).</span><input type="file" id="fIn" multiple hidden accept=".pdf,.pptx,.docx,.txt,.md,.csv,.png,.jpg,.jpeg,.webp"></div><div id="upSt"></div>
     <h2>Tài liệu của bạn</h2>${docs.length ? `<table><thead><tr><th></th><th>Tên</th><th>Loại</th><th>Ký tự</th><th></th></tr></thead><tbody>${docs.map(d => `<tr><td><input type="checkbox" class="ex" value="${d.id}"></td><td>${esc(d.name)}</td><td>${esc(d.kind)}</td><td>${d.chars.toLocaleString()}</td><td class="act"><button class="b" data-pv="${d.id}">Xem</button> <button class="b danger" data-rm="${d.id}">✕</button></td></tr>`).join("")}</tbody></table>
     <h2>🧪 Tạo đề kiểm tra từ tài liệu đã tick</h2><div class="card"><div class="row"><label class="f">Số câu<input id="exN" type="number" value="10" min="3" max="25" style="width:90px"></label><label class="f">Dạng<select id="exK"><option value="mixed">Trộn</option><option value="mcq">Trắc nghiệm</option><option value="fill">Điền từ</option></select></label><label class="f" style="flex:1">Tập trung vào (tuỳ chọn)<input id="exF" placeholder="vd. hoofdstuk 4, onregelmatige werkwoorden"></label><button class="b pri" id="exGo" style="align-self:flex-end">Tạo đề</button></div><div id="exOut"></div></div>` : '<p class="sub">Chưa có tài liệu.</p>'}`;
   const drop = $("#drop"), fin = $("#fIn");
@@ -468,7 +503,8 @@ async function docsView() {
   drop.ondragover = e => { e.preventDefault(); drop.classList.add("over"); }; drop.ondragleave = () => drop.classList.remove("over");
   drop.ondrop = e => { e.preventDefault(); drop.classList.remove("over"); upload([...e.dataTransfer.files]); }; fin.onchange = () => upload([...fin.files]);
   async function upload(files) {
-    const st = $("#upSt"); st.innerHTML = ""; for (const f of files) { st.innerHTML += `<div class="prog">Đang xử lý ${esc(f.name)}…</div>`; const fd = new FormData(); fd.append("file", f); try { await api("/api/docs/upload", { method: "POST", body: fd }); } catch (e) { toast(f.name + ": " + e.message); } }
+    const st = $("#upSt"); st.innerHTML = ""; for (const f of files) { const row = document.createElement("div"); row.className = "prog"; st.appendChild(row); try { await uploadDoc(f, p => row.textContent = p); row.textContent = "✓ " + f.name; } catch (e) { row.className = "err"; row.textContent = f.name + ": " + e.message; } }
+    if (st.querySelector(".err")) return;  // keep the error visible; the list refreshes on the next visit
     docsView();
   }
   $$("[data-rm]").forEach(b => b.onclick = async () => { if (confirm("Xoá tài liệu?")) { await api("/api/docs/" + b.dataset.rm, { method: "DELETE" }); docsView(); } });
