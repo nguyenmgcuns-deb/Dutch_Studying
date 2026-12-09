@@ -301,3 +301,33 @@ def test_import_limit_notes(client, mod, monkeypatch):
     assert j["status"] == "done" and any("chỉ đọc" in n for n in j["result"]["notes"])
     j = wait_job(client, client.post("/api/vocab/import", json={"text": "a = b\nc = d\ne = f"}).get_json()["job"])
     assert j["result"]["notes"] == []
+
+
+def test_llm_switches_when_model_retired(mod, monkeypatch):
+    class R:
+        def __init__(self, code, data):
+            self.status_code, self._d = code, data
+            self.text = json.dumps(data)
+            self.ok = code < 400
+
+        def json(self):
+            return self._d
+
+    sent = []
+
+    def post(url, headers=None, json=None, timeout=None):
+        sent.append(json)
+        if json["model"] == "old-model":
+            return R(404, {"error": {"message": "The model `old-model` does not exist", "code": "model_not_found"}})
+        return R(200, {"choices": [{"message": {"content": "Hallo!"}}]})
+
+    monkeypatch.setattr(mod.requests, "post", post)
+    monkeypatch.setattr(mod.requests, "get", lambda *a, **k: R(200, {"data": [{"id": "qwen/qwen3.8-27b"}, {"id": "openai/gpt-oss-120b"}]}))
+    monkeypatch.setattr(mod, "LLM_MODEL", "old-model")
+    monkeypatch.setattr(mod, "_MODEL_SWAP", {})
+    assert mod.llm([{"role": "user", "content": "hoi"}]) == "Hallo!"
+    assert sent[-1]["model"] == "openai/gpt-oss-120b" and sent[-1]["reasoning_effort"] == "low"
+    assert mod.active_model("old-model") == "openai/gpt-oss-120b"
+    n = len(sent)
+    mod.llm([{"role": "user", "content": "nog eens"}])   # remembered: no second failing call
+    assert len(sent) == n + 1

@@ -3,8 +3,8 @@
 Env vars:
   GROQ_API_KEY / LLM_API_KEY   key for an OpenAI-compatible LLM endpoint (Groq by default)
   LLM_BASE_URL                 default https://api.groq.com/openai/v1
-  LLM_MODEL                    default llama-3.3-70b-versatile
-  LLM_VISION_MODEL             default meta-llama/llama-4-scout-17b-16e-instruct (picture description)
+  LLM_MODEL                    default openai/gpt-oss-120b (falls back automatically if a model is retired)
+  LLM_VISION_MODEL             default qwen/qwen3.8-27b (picture description)
   APP_PASSWORD                 if set, the whole site is behind HTTP Basic auth (any username)
   DATA_DIR                     where the SQLite DB lives (default ./data)
   YT_PROXY                     optional proxy URL for YouTube transcript fetching
@@ -49,8 +49,8 @@ DB_PATH = os.path.join(DATA_DIR, "app.db")
 # Never hardcode the key: set GROQ_API_KEY in the environment (or a local, git-ignored .env file).
 LLM_KEY = os.environ.get("GROQ_API_KEY") or os.environ.get("LLM_API_KEY", "")
 LLM_BASE = os.environ.get("LLM_BASE_URL", "https://api.groq.com/openai/v1").rstrip("/")
-LLM_MODEL = os.environ.get("LLM_MODEL", "llama-3.3-70b-versatile")
-LLM_VISION_MODEL = os.environ.get("LLM_VISION_MODEL", "meta-llama/llama-4-scout-17b-16e-instruct")
+LLM_MODEL = os.environ.get("LLM_MODEL", "openai/gpt-oss-120b")
+LLM_VISION_MODEL = os.environ.get("LLM_VISION_MODEL", "qwen/qwen3.8-27b")
 APP_PASSWORD = os.environ.get("APP_PASSWORD", "")
 
 app = Flask(__name__, static_folder="static", static_url_path="")
@@ -123,10 +123,45 @@ class LLMError(Exception):
     pass
 
 
+# Providers retire models (Groq removed llama-3.3-70b-versatile). If the configured model is gone, the app
+# picks the first available model from these lists instead of failing.
+TEXT_FALLBACKS = ["openai/gpt-oss-120b", "qwen/qwen3.8-27b", "openai/gpt-oss-20b"]
+VISION_FALLBACKS = ["qwen/qwen3.8-27b"]
+_MODEL_SWAP = {}  # retired model -> replacement, remembered for the life of the process
+
+
+def _model_gone(r):
+    t = r.text.lower()
+    return r.status_code in (400, 404) and ("model_not_found" in t or "decommissioned" in t or "does not exist" in t)
+
+
+def _replacement(model, vision):
+    try:
+        r = requests.get(LLM_BASE + "/models", headers={"Authorization": "Bearer " + LLM_KEY}, timeout=20)
+        ids = {m["id"] for m in r.json().get("data", []) if m.get("active", True)}
+    except Exception:  # noqa: BLE001
+        return None
+    for cand in (VISION_FALLBACKS if vision else TEXT_FALLBACKS):
+        if cand in ids and cand != model:
+            return cand
+    return None
+
+
+def active_model(model):
+    return _MODEL_SWAP.get(model, model)
+
+
 def llm(messages, temperature=0.4, json_mode=False, max_tokens=4096, model=None):
     if not LLM_KEY:
         raise LLMError("Chưa cấu hình GROQ_API_KEY (đặt trong Environment của Render hoặc biến môi trường local).")
-    body = {"model": model or LLM_MODEL, "messages": messages, "temperature": temperature, "max_tokens": max_tokens}
+    want = model or LLM_MODEL
+    vision = want == LLM_VISION_MODEL
+    use = active_model(want)
+    body = {"model": use, "messages": messages, "temperature": temperature, "max_tokens": max_tokens}
+    if use.startswith("openai/gpt-oss"):
+        # reasoning model: keep thinking short, and leave room for it on top of the answer
+        body["reasoning_effort"] = "low"
+        body["max_tokens"] = max_tokens + 1500
     if json_mode:
         body["response_format"] = {"type": "json_object"}
     last = ""
@@ -146,9 +181,15 @@ def llm(messages, temperature=0.4, json_mode=False, max_tokens=4096, model=None)
             last = f"{r.status_code}: {r.text[:200]}"
             time.sleep(5 * (attempt + 1))
             continue
+        if _model_gone(r) and want not in _MODEL_SWAP:
+            new = _replacement(use, vision)
+            if new:
+                app.logger.warning("Model %s is not available, switching to %s", use, new)
+                _MODEL_SWAP[want] = new
+                return llm(messages, temperature, json_mode, max_tokens, model)
         if r.status_code >= 400:
             raise LLMError(f"LLM lỗi {r.status_code}: {r.text[:300]}")
-        return r.json()["choices"][0]["message"]["content"]
+        return r.json()["choices"][0]["message"]["content"] or ""
     raise LLMError("LLM không phản hồi / bị giới hạn tốc độ: " + last)
 
 
@@ -850,10 +891,11 @@ def yt_title(url):
 def assemble(title, parts, lang, jid):
     prog(jid, "Đang viết phần tóm tắt tổng quan…")
     body = "\n\n".join(parts)
+    h_sum, h_check = ("Quick summary", "Review checklist") if lang == "en" else ("Tóm tắt nhanh", "Checklist ôn tập")
     summary = llm([
         {"role": "system", "content": f"You are a Dutch teacher. Write in {LANGS.get(lang,'Vietnamese')}."},
         {"role": "user", "content": "Based on these detailed Dutch grammar notes, write a short Markdown overview: "
-         "'## Tóm tắt nhanh' (5-8 bullets of the key points) and '## Checklist ôn tập' (5 self-test questions). "
+         f"'## {h_sum}' (5-8 bullets of the key points) and '## {h_check}' (5 self-test questions). "
          "Do not repeat the full notes.\n\n" + body[:14000]}], temperature=0.2, max_tokens=1200)
     return f"# {title}\n\n{summary}\n\n---\n\n{body}\n"
 
@@ -870,7 +912,7 @@ def job_youtube(jid, url, transcript, lang):
     parts = []
     for i, c in enumerate(chunks, 1):
         prog(jid, f"Đang tạo note phần {i}/{len(chunks)}…")
-        parts.append(f"## Phần {i}\n\n" + notes_for_chunk(lang, "video transcript", title, c))
+        parts.append(f"## {'Part' if lang == 'en' else 'Phần'} {i}\n\n" + notes_for_chunk(lang, "video transcript", title, c))
     title = title or "Ghi chú ngữ pháp từ video"
     md = assemble(title, parts, lang, jid)
     nid = x("INSERT INTO notes(title,source,md,created) VALUES(?,?,?,?)", (title, url or "transcript", md, time.time()))
@@ -1160,7 +1202,7 @@ def healthz():
 
 @app.get("/api/status")
 def status():
-    return jsonify(llm=bool(LLM_KEY), model=LLM_MODEL)
+    return jsonify(llm=bool(LLM_KEY), model=active_model(LLM_MODEL))
 
 
 @app.get("/")
