@@ -1,0 +1,1003 @@
+"""Leer Nederlands - Dutch learning web app (Flask backend).
+
+Env vars:
+  GROQ_API_KEY / LLM_API_KEY   key for an OpenAI-compatible LLM endpoint (Groq by default)
+  LLM_BASE_URL                 default https://api.groq.com/openai/v1
+  LLM_MODEL                    default llama-3.3-70b-versatile
+  LLM_VISION_MODEL             default meta-llama/llama-4-scout-17b-16e-instruct (picture description)
+  APP_PASSWORD                 if set, the whole site is behind HTTP Basic auth (any username)
+  DATA_DIR                     where the SQLite DB lives (default ./data)
+  YT_PROXY                     optional proxy URL for YouTube transcript fetching
+"""
+import hmac
+import html as htmllib
+import io
+import json
+import os
+import re
+import sqlite3
+import threading
+import time
+import uuid
+from urllib.parse import parse_qs, urlparse
+
+import requests
+from flask import Flask, Response, jsonify, request, send_from_directory
+
+BASE = os.path.dirname(os.path.abspath(__file__))
+
+
+def _load_dotenv(path):
+    """Minimal .env loader (KEY=VALUE lines) so local dev needs no extra package. Real env vars win."""
+    if not os.path.isfile(path):
+        return
+    with open(path, encoding="utf-8") as fh:
+        for line in fh:
+            line = line.strip()
+            if line and not line.startswith("#") and "=" in line:
+                k, v = line.split("=", 1)
+                os.environ.setdefault(k.strip(), v.strip().strip('"').strip("'"))
+
+
+_load_dotenv(os.path.join(BASE, ".env"))
+DATA_DIR = os.environ.get("DATA_DIR", os.path.join(BASE, "data"))
+os.makedirs(DATA_DIR, exist_ok=True)
+DB_PATH = os.path.join(DATA_DIR, "app.db")
+
+# Never hardcode the key: set GROQ_API_KEY in the environment (or a local, git-ignored .env file).
+LLM_KEY = os.environ.get("GROQ_API_KEY") or os.environ.get("LLM_API_KEY", "")
+LLM_BASE = os.environ.get("LLM_BASE_URL", "https://api.groq.com/openai/v1").rstrip("/")
+LLM_MODEL = os.environ.get("LLM_MODEL", "llama-3.3-70b-versatile")
+LLM_VISION_MODEL = os.environ.get("LLM_VISION_MODEL", "meta-llama/llama-4-scout-17b-16e-instruct")
+APP_PASSWORD = os.environ.get("APP_PASSWORD", "")
+
+app = Flask(__name__, static_folder="static", static_url_path="")
+app.config["MAX_CONTENT_LENGTH"] = 60 * 1024 * 1024
+
+with open(os.path.join(BASE, "wordlists.json"), encoding="utf-8") as f:
+    WORDLISTS = json.load(f)
+
+
+# --------------------------------------------------------------------------- auth
+@app.before_request
+def _auth():
+    if not APP_PASSWORD or request.path == "/healthz":
+        return None
+    a = request.authorization
+    if a and a.password and hmac.compare_digest(a.password, APP_PASSWORD):
+        return None
+    return Response("Login required", 401, {"WWW-Authenticate": 'Basic realm="Leer Nederlands"'})
+
+
+# --------------------------------------------------------------------------- db
+def db():
+    c = sqlite3.connect(DB_PATH, timeout=30)
+    c.row_factory = sqlite3.Row
+    return c
+
+
+def q(sql, args=(), one=False):
+    c = db()
+    try:
+        rows = c.execute(sql, args).fetchall()
+    finally:
+        c.close()
+    rows = [dict(r) for r in rows]
+    return (rows[0] if rows else None) if one else rows
+
+
+def x(sql, args=()):
+    c = db()
+    try:
+        cur = c.execute(sql, args)
+        c.commit()
+        return cur.lastrowid
+    finally:
+        c.close()
+
+
+def init_db():
+    c = db()
+    c.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS decks(id INTEGER PRIMARY KEY, name TEXT, created REAL);
+        CREATE TABLE IF NOT EXISTS cards(id INTEGER PRIMARY KEY, deck_id INTEGER, nl TEXT, en TEXT,
+            example TEXT DEFAULT '', box INTEGER DEFAULT 0, created REAL);
+        CREATE TABLE IF NOT EXISTS docs(id INTEGER PRIMARY KEY, name TEXT, kind TEXT, text TEXT,
+            chars INTEGER, created REAL);
+        CREATE TABLE IF NOT EXISTS notes(id INTEGER PRIMARY KEY, title TEXT, source TEXT, md TEXT,
+            created REAL);
+        """
+    )
+    c.commit()
+    c.close()
+
+
+init_db()
+
+
+# --------------------------------------------------------------------------- LLM
+class LLMError(Exception):
+    pass
+
+
+def llm(messages, temperature=0.4, json_mode=False, max_tokens=4096, model=None):
+    if not LLM_KEY:
+        raise LLMError("Chưa cấu hình GROQ_API_KEY (đặt trong Environment của Render hoặc biến môi trường local).")
+    body = {"model": model or LLM_MODEL, "messages": messages, "temperature": temperature, "max_tokens": max_tokens}
+    if json_mode:
+        body["response_format"] = {"type": "json_object"}
+    last = ""
+    for attempt in range(4):
+        try:
+            r = requests.post(
+                LLM_BASE + "/chat/completions",
+                headers={"Authorization": "Bearer " + LLM_KEY, "Content-Type": "application/json"},
+                json=body,
+                timeout=150,
+            )
+        except requests.RequestException as e:
+            last = str(e)
+            time.sleep(2 * (attempt + 1))
+            continue
+        if r.status_code == 429 or r.status_code >= 500:
+            last = f"{r.status_code}: {r.text[:200]}"
+            time.sleep(5 * (attempt + 1))
+            continue
+        if r.status_code >= 400:
+            raise LLMError(f"LLM lỗi {r.status_code}: {r.text[:300]}")
+        return r.json()["choices"][0]["message"]["content"]
+    raise LLMError("LLM không phản hồi / bị giới hạn tốc độ: " + last)
+
+
+def parse_json(text):
+    try:
+        return json.loads(text)
+    except Exception:
+        m = re.search(r"\{.*\}", text, re.S)
+        if m:
+            return json.loads(m.group(0))
+        raise LLMError("LLM trả về JSON không hợp lệ")
+
+
+def to_int(v, default, lo, hi):
+    """Parse a client-supplied number safely and clamp it (bad input must not cause a 500)."""
+    try:
+        n = int(v)
+    except (TypeError, ValueError):
+        n = default
+    return max(lo, min(n, hi))
+
+
+# --------------------------------------------------------------------------- jobs
+JOBS = {}
+
+
+def start_job(fn, *args):
+    jid = uuid.uuid4().hex[:12]
+    JOBS[jid] = {"status": "running", "progress": "Đang bắt đầu…", "result": None, "error": None, "t": time.time()}
+
+    def run():
+        try:
+            JOBS[jid]["result"] = fn(jid, *args)
+            JOBS[jid]["status"] = "done"
+        except Exception as e:  # noqa: BLE001
+            JOBS[jid]["error"] = str(e)
+            JOBS[jid]["status"] = "error"
+
+    threading.Thread(target=run, daemon=True).start()
+    # list() snapshot: other request threads may add jobs while we iterate
+    for k in [k for k, v in list(JOBS.items()) if time.time() - v["t"] > 3600]:
+        JOBS.pop(k, None)
+    return jid
+
+
+def prog(jid, msg):
+    JOBS[jid]["progress"] = msg
+
+
+@app.get("/api/jobs/<jid>")
+def job_get(jid):
+    j = JOBS.get(jid)
+    if not j:
+        return jsonify(error="Không tìm thấy job"), 404
+    return jsonify(status=j["status"], progress=j["progress"], result=j["result"], error=j["error"])
+
+
+# --------------------------------------------------------------------------- text extraction / chunking
+def extract_text(filename, data):
+    ext = filename.lower().rsplit(".", 1)[-1] if "." in filename else ""
+    if ext == "pdf":
+        from pypdf import PdfReader
+
+        reader = PdfReader(io.BytesIO(data))
+        return "\n\n".join((p.extract_text() or "") for p in reader.pages)
+    if ext == "pptx":
+        from pptx import Presentation
+
+        prs = Presentation(io.BytesIO(data))
+        out = []
+        for i, slide in enumerate(prs.slides, 1):
+            parts = []
+            for sh in slide.shapes:
+                if sh.has_text_frame:
+                    parts.append(sh.text_frame.text)
+                if getattr(sh, "has_table", False) and sh.has_table:
+                    for row in sh.table.rows:
+                        parts.append(" | ".join(c.text for c in row.cells))
+            out.append(f"--- Slide {i} ---\n" + "\n".join(parts))
+        return "\n\n".join(out)
+    if ext == "docx":
+        import docx
+
+        d = docx.Document(io.BytesIO(data))
+        out = []
+        for p in d.paragraphs:
+            if p.style is not None and p.style.name.lower().startswith("heading"):
+                out.append("# " + p.text)
+            else:
+                out.append(p.text)
+        for t in d.tables:
+            for row in t.rows:
+                out.append(" | ".join(c.text for c in row.cells))
+        return "\n".join(out)
+    return data.decode("utf-8", errors="replace")
+
+
+def chunk_text(t, size=1800):
+    chunks, cur = [], ""
+    for p in re.split(r"\n\s*\n", t):
+        if cur and len(cur) + len(p) > size:
+            chunks.append(cur.strip())
+            cur = ""
+        cur += p + "\n\n"
+    if cur.strip():
+        chunks.append(cur.strip())
+    return chunks
+
+
+def retrieve(doc_ids, query, k=4, maxchars=6500):
+    """Tiny keyword retriever over the user's uploaded course material."""
+    if not doc_ids:
+        return ""
+    chunks = []
+    for did in doc_ids:
+        d = q("SELECT name,text FROM docs WHERE id=?", (int(did),), one=True)
+        if d:
+            chunks += [(d["name"], c) for c in chunk_text(d["text"])]
+    if not chunks:
+        return ""
+    words = {w for w in re.findall(r"\w{3,}", (query or "").lower())}
+    if words:
+        scored = sorted(chunks, key=lambda nc: -len(words & set(re.findall(r"\w{3,}", nc[1].lower()))))
+        top = scored[:k]
+    else:
+        step = max(1, len(chunks) // k)
+        top = chunks[::step][:k]
+    out, total = [], 0
+    for name, c in top:
+        c = c[:2200]
+        if total + len(c) > maxchars:
+            break
+        out.append(f"[{name}]\n{c}")
+        total += len(c)
+    return "\n\n".join(out)
+
+
+def html_to_text(h):
+    h = re.sub(r"(?is)<(script|style|noscript|svg).*?</\1>", " ", h)
+    h = re.sub(r"(?i)<br\s*/?>|</(p|div|li|tr|h\d)>", "\n", h)
+    h = re.sub(r"<[^>]+>", " ", h)
+    h = htmllib.unescape(h)
+    return re.sub(r"[ \t]+", " ", re.sub(r"\n\s*\n+", "\n", h)).strip()
+
+
+# --------------------------------------------------------------------------- docs
+@app.post("/api/docs/upload")
+def docs_upload():
+    f = request.files.get("file")
+    if not f:
+        return jsonify(error="Thiếu file"), 400
+    try:
+        text = extract_text(f.filename, f.read())
+    except Exception as e:  # noqa: BLE001
+        return jsonify(error=f"Không đọc được file: {e}"), 400
+    if len(text.strip()) < 20:
+        return jsonify(error="File không có text đọc được (PDF scan? hãy dùng bản có text hoặc OCR trước)."), 400
+    kind = f.filename.rsplit(".", 1)[-1].lower() if "." in f.filename else "txt"
+    did = x("INSERT INTO docs(name,kind,text,chars,created) VALUES(?,?,?,?,?)",
+            (f.filename, kind, text, len(text), time.time()))
+    return jsonify(id=did, name=f.filename, chars=len(text))
+
+
+@app.get("/api/docs")
+def docs_list():
+    return jsonify(q("SELECT id,name,kind,chars,created FROM docs ORDER BY id DESC"))
+
+
+@app.get("/api/docs/<int:did>")
+def docs_get(did):
+    d = q("SELECT id,name,kind,chars,substr(text,1,4000) AS preview FROM docs WHERE id=?", (did,), one=True)
+    return jsonify(d) if d else (jsonify(error="not found"), 404)
+
+
+@app.delete("/api/docs/<int:did>")
+def docs_del(did):
+    x("DELETE FROM docs WHERE id=?", (did,))
+    return jsonify(ok=True)
+
+
+# --------------------------------------------------------------------------- vocab: decks & cards
+@app.get("/api/decks")
+def decks_list():
+    rows = q("""SELECT d.id,d.name,d.created,COUNT(c.id) AS n,COALESCE(SUM(c.box>=2),0) AS known
+                FROM decks d LEFT JOIN cards c ON c.deck_id=d.id GROUP BY d.id ORDER BY d.id DESC""")
+    return jsonify(rows)
+
+
+@app.post("/api/decks")
+def decks_create():
+    name = (request.json or {}).get("name", "").strip() or "Bộ thẻ mới"
+    return jsonify(id=x("INSERT INTO decks(name,created) VALUES(?,?)", (name, time.time())), name=name)
+
+
+@app.get("/api/decks/<int:did>")
+def decks_get(did):
+    d = q("SELECT * FROM decks WHERE id=?", (did,), one=True)
+    if not d:
+        return jsonify(error="not found"), 404
+    d["cards"] = q("SELECT * FROM cards WHERE deck_id=? ORDER BY id", (did,))
+    return jsonify(d)
+
+
+@app.patch("/api/decks/<int:did>")
+def decks_rename(did):
+    x("UPDATE decks SET name=? WHERE id=?", ((request.json or {}).get("name", "").strip() or "Bộ thẻ", did))
+    return jsonify(ok=True)
+
+
+@app.delete("/api/decks/<int:did>")
+def decks_del(did):
+    x("DELETE FROM cards WHERE deck_id=?", (did,))
+    x("DELETE FROM decks WHERE id=?", (did,))
+    return jsonify(ok=True)
+
+
+@app.post("/api/decks/<int:did>/cards")
+def cards_add(did):
+    j = request.get_json(silent=True) or {}
+    if not q("SELECT id FROM decks WHERE id=?", (did,), one=True):
+        return jsonify(error="not found"), 404
+    items = j.get("cards") or [j]
+    ids = []
+    for it in items:
+        if not isinstance(it, dict):
+            continue
+        nl, en = str(it.get("nl") or "").strip(), str(it.get("en") or "").strip()
+        if nl and en:
+            ids.append(x("INSERT INTO cards(deck_id,nl,en,example,created) VALUES(?,?,?,?,?)",
+                         (did, nl, en, (it.get("example") or "").strip(), time.time())))
+    return jsonify(added=len(ids), ids=ids)
+
+
+@app.put("/api/cards/<int:cid>")
+def cards_update(cid):
+    j = request.json or {}
+    x("UPDATE cards SET nl=?,en=?,example=? WHERE id=?",
+      ((j.get("nl") or "").strip(), (j.get("en") or "").strip(), (j.get("example") or "").strip(), cid))
+    return jsonify(ok=True)
+
+
+@app.delete("/api/cards/<int:cid>")
+def cards_del(cid):
+    x("DELETE FROM cards WHERE id=?", (cid,))
+    return jsonify(ok=True)
+
+
+@app.post("/api/cards/<int:cid>/progress")
+def cards_progress(cid):
+    known = bool((request.json or {}).get("known"))
+    x("UPDATE cards SET box=CASE WHEN ?=1 THEN MIN(box+1,5) ELSE 0 END WHERE id=?", (1 if known else 0, cid))
+    return jsonify(ok=True)
+
+
+@app.post("/api/decks/<int:did>/reset")
+def deck_reset(did):
+    x("UPDATE cards SET box=0 WHERE deck_id=?", (did,))
+    return jsonify(ok=True)
+
+
+# --------------------------------------------------------------------------- vocab: import / translate
+PAIR_SEPS = ["\t", ";", " = ", " - ", " – ", " — ", "|", " : "]
+
+
+def parse_pairs(text):
+    lines = [l.strip() for l in text.splitlines() if l.strip()]
+    csv_like = len(lines) >= 3 and sum(1 for l in lines if l.count(",") == 1 and len(l) < 80) >= 0.7 * len(lines)
+    pairs, singles = [], []
+    for line in lines:
+        parts = None
+        for sep in PAIR_SEPS + ([","] if csv_like else []):
+            if sep in line:
+                parts = [p.strip().strip('"') for p in line.split(sep, 1)]
+                break
+        if parts and len(parts) == 2 and parts[0] and parts[1]:
+            pairs.append(parts)
+        else:
+            singles.append(line)
+    return pairs, singles
+
+
+def valid_items(data):
+    """Keep only {nl, en, example} vocab items with non-empty string fields from an LLM JSON reply."""
+    out = []
+    for it in (data.get("items") if isinstance(data, dict) else None) or []:
+        if isinstance(it, dict) and isinstance(it.get("nl"), str) and isinstance(it.get("en"), str)                 and it["nl"].strip() and it["en"].strip():
+            ex = it.get("example")
+            out.append({"nl": it["nl"].strip(), "en": it["en"].strip(), "example": ex.strip() if isinstance(ex, str) else ""})
+    return out
+
+
+def translate_words(words, jid=None):
+    """Dutch words/phrases -> [{nl,en,example}] using the LLM, batched."""
+    out = []
+    for i in range(0, len(words), 30):
+        batch = words[i:i + 30]
+        if jid:
+            prog(jid, f"Đang dịch {min(i + 30, len(words))}/{len(words)} từ…")
+        msg = [
+            {"role": "system", "content": "You are a Dutch-English dictionary. Return ONLY JSON."},
+            {"role": "user", "content": (
+                "For each Dutch word or phrase below give a concise English translation and one short, simple Dutch "
+                "example sentence. Keep the Dutch word as given, but if it is a noun without its article add 'de' or "
+                "'het'. If an item is not Dutch (e.g. English), translate it to Dutch as 'nl' and keep the original as "
+                "'en'. Output JSON: {\"items\":[{\"nl\":\"\",\"en\":\"\",\"example\":\"\"}]} in the same order.\n\n"
+                + "\n".join(batch))},
+        ]
+        data = parse_json(llm(msg, temperature=0.1, json_mode=True))
+        out += valid_items(data)
+    return out
+
+
+def extract_vocab_from_text(text, jid=None, max_chunks=6):
+    items = []
+    chunks = chunk_text(text, 3500)[:max_chunks]
+    for i, c in enumerate(chunks, 1):
+        if jid:
+            prog(jid, f"Đang trích từ vựng phần {i}/{len(chunks)}…")
+        msg = [
+            {"role": "system", "content": "You extract Dutch vocabulary for language learners. Return ONLY JSON."},
+            {"role": "user", "content": (
+                "From the material below, extract the useful Dutch vocabulary (words and short phrases a learner "
+                "should study; nouns with de/het). Give an English translation and a short Dutch example (use the "
+                "material's own sentence if possible). Skip names, numbers and duplicates. Max 40 items. JSON: "
+                "{\"items\":[{\"nl\":\"\",\"en\":\"\",\"example\":\"\"}]}\n\nMATERIAL:\n" + c)},
+        ]
+        data = parse_json(llm(msg, temperature=0.1, json_mode=True))
+        items += valid_items(data)
+    seen, uniq = set(), []
+    for it in items:
+        k = it["nl"].lower()
+        if k not in seen:
+            seen.add(k)
+            uniq.append(it)
+    return uniq
+
+
+def smart_vocab(text, order, jid):
+    pairs, singles = parse_pairs(text)
+    items = []
+    if len(pairs) >= 3 and len(pairs) >= len(singles):
+        for a, b in pairs:
+            nl, en = (a, b) if order == "nl-en" else (b, a)
+            items.append({"nl": nl, "en": en, "example": ""})
+        if singles:
+            items += translate_words(singles, jid)
+        return items
+    lines = [l.strip() for l in text.splitlines() if l.strip()]
+    if len(lines) >= 3 and sum(len(l) for l in lines) / len(lines) < 30:
+        return translate_words(lines[:300], jid)
+    return extract_vocab_from_text(text, jid)
+
+
+def job_import(jid, deck_name, deck_id, text, url, doc_id, order):
+    if url:
+        prog(jid, "Đang tải liên kết…")
+        r = requests.get(url, timeout=30, headers={"User-Agent": "Mozilla/5.0 (LeerNederlands)"})
+        r.raise_for_status()
+        ctype = r.headers.get("content-type", "")
+        if "html" in ctype:
+            text = html_to_text(r.text)
+            items = extract_vocab_from_text(text, jid)
+        else:
+            items = smart_vocab(r.text, order, jid)
+    elif doc_id:
+        d = q("SELECT name,text FROM docs WHERE id=?", (int(doc_id),), one=True)
+        if not d:
+            raise LLMError("Không tìm thấy tài liệu")
+        deck_name = deck_name or d["name"]
+        items = smart_vocab(d["text"], order, jid)
+    else:
+        items = smart_vocab(text or "", order, jid)
+    if not items:
+        raise LLMError("Không tìm được từ vựng nào trong nguồn này.")
+    if not deck_id:
+        deck_id = x("INSERT INTO decks(name,created) VALUES(?,?)", (deck_name or "Bộ thẻ import", time.time()))
+    for it in items:
+        x("INSERT INTO cards(deck_id,nl,en,example,created) VALUES(?,?,?,?,?)",
+          (deck_id, it["nl"].strip(), it["en"].strip(), (it.get("example") or "").strip(), time.time()))
+    return {"deck_id": deck_id, "added": len(items)}
+
+
+@app.post("/api/vocab/import")
+def vocab_import():
+    j = request.json or {}
+    jid = start_job(job_import, j.get("deck_name"), j.get("deck_id"), j.get("text"), j.get("url"),
+                    j.get("doc_id"), j.get("order", "nl-en"))
+    return jsonify(job=jid)
+
+
+@app.post("/api/translate")
+def translate():
+    raw = (request.get_json(silent=True) or {}).get("words") or []
+    words = [w.strip() for w in raw if isinstance(w, str) and w.strip()] if isinstance(raw, list) else []
+    if not words:
+        return jsonify(error="Thiếu từ cần dịch"), 400
+    try:
+        return jsonify(items=translate_words(words[:60]))
+    except LLMError as e:
+        return jsonify(error=str(e)), 502
+
+
+# --------------------------------------------------------------------------- word library (level/topic)
+@app.get("/api/library")
+def library():
+    out = {}
+    for lvl, topics in WORDLISTS.items():
+        out[lvl] = {t: [{"nl": a, "en": b} for a, b in words] for t, words in topics.items()}
+    return jsonify(out)
+
+
+@app.post("/api/library/add")
+def library_add():
+    j = request.json or {}
+    lvl, topic = j.get("level"), j.get("topic")
+    words = WORDLISTS.get(lvl, {}).get(topic)
+    if words is None:
+        return jsonify(error="Không có topic này"), 404
+    did = x("INSERT INTO decks(name,created) VALUES(?,?)", (f"{lvl} · {topic}", time.time()))
+    for a, b in words:
+        x("INSERT INTO cards(deck_id,nl,en,created) VALUES(?,?,?,?)", (did, a, b, time.time()))
+    return jsonify(deck_id=did, added=len(words))
+
+
+@app.post("/api/library/generate")
+def library_generate():
+    j = request.json or {}
+    level, topic, n = j.get("level", "A2"), j.get("topic", "algemeen"), to_int(j.get("n"), 20, 1, 40)
+    msg = [
+        {"role": "system", "content": "You are a Dutch teacher. Return ONLY JSON."},
+        {"role": "user", "content": (
+            f"Give {n} useful Dutch vocabulary items at CEFR level {level} for the topic '{topic}'. Nouns with de/het. "
+            "Include a short Dutch example sentence. JSON: {\"items\":[{\"nl\":\"\",\"en\":\"\",\"example\":\"\"}]}")},
+    ]
+    try:
+        items = parse_json(llm(msg, temperature=0.5, json_mode=True)).get("items", [])
+    except LLMError as e:
+        return jsonify(error=str(e)), 502
+    items = [it for it in items if isinstance(it, dict) and it.get("nl") and it.get("en")]
+    if not items:
+        return jsonify(error="AI không trả về từ nào, hãy thử lại."), 502
+    did = x("INSERT INTO decks(name,created) VALUES(?,?)", (f"{level} · {topic} (AI)", time.time()))
+    for it in items:
+        x("INSERT INTO cards(deck_id,nl,en,example,created) VALUES(?,?,?,?,?)",
+          (did, str(it["nl"]), str(it["en"]), str(it.get("example") or ""), time.time()))
+    return jsonify(deck_id=did, added=len(items))
+
+
+# --------------------------------------------------------------------------- exam from documents
+@app.post("/api/exam")
+def exam():
+    j = request.json or {}
+    doc_ids, n, kind = j.get("doc_ids") or [], to_int(j.get("n"), 10, 1, 25), j.get("kind", "mixed")
+    try:
+        doc_ids = [int(d) for d in doc_ids]
+    except (TypeError, ValueError):
+        return jsonify(error="doc_ids không hợp lệ"), 400
+    focus = j.get("focus", "")
+    material = retrieve(doc_ids, focus, k=6, maxchars=9000)
+    if not material:
+        return jsonify(error="Hãy chọn ít nhất một tài liệu."), 400
+    kinds = {"mcq": "multiple-choice only", "fill": "fill-in-the-blank only", "mixed": "a mix of multiple-choice and fill-in-the-blank"}[kind if kind in ("mcq", "fill", "mixed") else "mixed"]
+    msg = [
+        {"role": "system", "content": "You are a Dutch exam writer. Return ONLY JSON."},
+        {"role": "user", "content": (
+            f"Using ONLY the course material below (vocabulary, grammar, texts), write {n} exam questions, {kinds}"
+            + (f", focusing on: {focus}" if focus else "")
+            + ". Questions are in Dutch (add English hints only when needed). Each has an explanation in English. "
+            "JSON: {\"questions\":[{\"type\":\"mcq\",\"q\":\"\",\"options\":[\"\",\"\",\"\",\"\"],\"answer\":0,\"explanation\":\"\"},"
+            "{\"type\":\"fill\",\"q\":\"sentence with ___\",\"answer\":\"\",\"explanation\":\"\"}]} "
+            "('answer' for mcq is the index of the correct option.)\n\nMATERIAL:\n" + material)},
+    ]
+    try:
+        data = parse_json(llm(msg, temperature=0.4, json_mode=True, max_tokens=6000))
+    except LLMError as e:
+        return jsonify(error=str(e)), 502
+    return jsonify(questions=clean_questions(data.get("questions", [])))
+
+
+def clean_questions(raw):
+    """LLM output is not trusted: drop malformed questions and normalise MCQ answers to an option index
+    (models sometimes return the answer text or a letter instead of the index), so the UI never crashes."""
+    out = []
+    for qd in raw if isinstance(raw, list) else []:
+        if not isinstance(qd, dict) or not str(qd.get("q") or "").strip():
+            continue
+        opts = qd.get("options")
+        if isinstance(opts, list) and len(opts) >= 2:
+            opts = [str(o) for o in opts]
+            ans = qd.get("answer")
+            idx = None
+            if isinstance(ans, int) and 0 <= ans < len(opts):
+                idx = ans
+            elif isinstance(ans, str):
+                a = ans.strip()
+                if a.isdigit() and int(a) < len(opts):
+                    idx = int(a)
+                elif len(a) == 1 and a.upper() in "ABCDEFGH" and "ABCDEFGH".index(a.upper()) < len(opts):
+                    idx = "ABCDEFGH".index(a.upper())
+                else:
+                    idx = next((i for i, o in enumerate(opts) if o.strip().lower() == a.lower()), None)
+            if idx is None:
+                continue
+            out.append({"type": "mcq", "q": str(qd["q"]), "options": opts, "answer": idx,
+                        "explanation": str(qd.get("explanation") or "")})
+        elif str(qd.get("answer") or "").strip():
+            out.append({"type": "fill", "q": str(qd["q"]), "answer": str(qd["answer"]),
+                        "explanation": str(qd.get("explanation") or "")})
+    return out
+
+
+# --------------------------------------------------------------------------- grammar notes
+LANGS = {"vi": "Vietnamese", "en": "English"}
+
+
+def grammar_prompt(lang, kind, title):
+    return (
+        f"You are an expert Dutch teacher. From the {kind} excerpt below, write COMPLETE and accurate study notes "
+        f"in Markdown. Write explanations in {LANGS.get(lang, 'Vietnamese')}; keep Dutch terms and examples in Dutch "
+        "with an English translation in parentheses. Cover EVERY grammar point present: the rule, how to form it, word "
+        "order, exceptions, common mistakes, 3+ example sentences, and where useful a small table. Also list new "
+        "vocabulary with de/het. Do not invent rules that are not supported by Dutch grammar; if the excerpt is "
+        "unclear, say so. Use '###' headings (the section title is already given as a higher-level heading)."
+        + (f" Context: {title}" if title else "")
+    )
+
+
+def notes_for_chunk(lang, kind, title, text):
+    return llm([{"role": "system", "content": grammar_prompt(lang, kind, title)},
+                {"role": "user", "content": text}], temperature=0.2, max_tokens=4000)
+
+
+def yt_id(url):
+    u = urlparse(url.strip())
+    if u.hostname and "youtu.be" in u.hostname:
+        return u.path.strip("/").split("/")[0]
+    if u.hostname and "youtube" in u.hostname:
+        if u.path.startswith(("/shorts/", "/embed/", "/live/")):
+            return u.path.split("/")[2]
+        return (parse_qs(u.query).get("v") or [""])[0]
+    return ""
+
+
+def fetch_transcript(vid):
+    try:
+        from youtube_transcript_api import YouTubeTranscriptApi
+    except ImportError as e:
+        raise LLMError("Thiếu thư viện youtube-transcript-api") from e
+    langs = ["nl", "nl-NL", "en", "en-US", "en-GB", "vi"]
+    proxy = os.environ.get("YT_PROXY")
+    try:
+        if hasattr(YouTubeTranscriptApi, "get_transcript"):  # old API (<1.0)
+            kw = {"proxies": {"http": proxy, "https": proxy}} if proxy else {}
+            items = YouTubeTranscriptApi.get_transcript(vid, languages=langs, **kw)
+            return " ".join(i["text"] for i in items)
+        if proxy:
+            from youtube_transcript_api.proxies import GenericProxyConfig
+
+            api = YouTubeTranscriptApi(proxy_config=GenericProxyConfig(http_url=proxy, https_url=proxy))
+        else:
+            api = YouTubeTranscriptApi()
+        return " ".join(s.text for s in api.fetch(vid, languages=langs))
+    except Exception as e:  # noqa: BLE001
+        raise LLMError(
+            "Không lấy được phụ đề YouTube tự động (YouTube thường chặn IP của server cloud). "
+            "Bạn hãy mở video → '…' → 'Hiện bản ghi âm' rồi dán transcript vào ô bên dưới. Chi tiết: " + str(e)[:150]
+        ) from e
+
+
+def yt_title(url):
+    try:
+        r = requests.get("https://www.youtube.com/oembed", params={"url": url, "format": "json"}, timeout=10)
+        return r.json().get("title", "")
+    except Exception:  # noqa: BLE001
+        return ""
+
+
+def assemble(title, parts, lang, jid):
+    prog(jid, "Đang viết phần tóm tắt tổng quan…")
+    body = "\n\n".join(parts)
+    summary = llm([
+        {"role": "system", "content": f"You are a Dutch teacher. Write in {LANGS.get(lang,'Vietnamese')}."},
+        {"role": "user", "content": "Based on these detailed Dutch grammar notes, write a short Markdown overview: "
+         "'## Tóm tắt nhanh' (5-8 bullets of the key points) and '## Checklist ôn tập' (5 self-test questions). "
+         "Do not repeat the full notes.\n\n" + body[:14000]}], temperature=0.2, max_tokens=1200)
+    return f"# {title}\n\n{summary}\n\n---\n\n{body}\n"
+
+
+def job_youtube(jid, url, transcript, lang):
+    title = yt_title(url) if url else ""
+    if not transcript:
+        vid = yt_id(url)
+        if not vid:
+            raise LLMError("Link YouTube không hợp lệ")
+        prog(jid, "Đang lấy phụ đề video…")
+        transcript = fetch_transcript(vid)
+    chunks = chunk_text(re.sub(r"\s+", " ", transcript).replace(". ", ".\n\n"), 8000)[:12]
+    parts = []
+    for i, c in enumerate(chunks, 1):
+        prog(jid, f"Đang tạo note phần {i}/{len(chunks)}…")
+        parts.append(f"## Phần {i}\n\n" + notes_for_chunk(lang, "video transcript", title, c))
+    title = title or "Ghi chú ngữ pháp từ video"
+    md = assemble(title, parts, lang, jid)
+    nid = x("INSERT INTO notes(title,source,md,created) VALUES(?,?,?,?)", (title, url or "transcript", md, time.time()))
+    return {"note_id": nid}
+
+
+CHAPTER_RE = re.compile(r"^\s*(?:#+\s*)?(hoofdstuk|chapter|les|lesson|thema|unit|week|lektion|bài)\s*\d+.*$", re.I | re.M)
+
+
+def split_chapters(text):
+    ms = list(CHAPTER_RE.finditer(text))
+    if len(ms) >= 2:
+        segs = []
+        for i, m in enumerate(ms):
+            end = ms[i + 1].start() if i + 1 < len(ms) else len(text)
+            body = text[m.end():end].strip()
+            if len(body) > 150:
+                segs.append((m.group(0).strip(), body))
+        if len(segs) >= 2:
+            return segs
+    chunks = chunk_text(text, 7000)
+    return [(f"Phần {i}", c) for i, c in enumerate(chunks, 1)]
+
+
+def job_book(jid, doc_id, lang, focus):
+    d = q("SELECT name,text FROM docs WHERE id=?", (int(doc_id),), one=True)
+    if not d:
+        raise LLMError("Không tìm thấy tài liệu")
+    segs = split_chapters(d["text"])[:40]
+    parts = []
+    for i, (title, body) in enumerate(segs, 1):
+        prog(jid, f"Đang note chương {i}/{len(segs)}: {title[:50]}")
+        subs = chunk_text(body, 9000)[:4]
+        sec = [notes_for_chunk(lang, "textbook chapter", f"{d['name']} - {title}"
+                               + (f" (focus: {focus})" if focus else ""), s) for s in subs]
+        parts.append(f"## {title}\n\n" + "\n\n".join(sec))
+    title = f"Ghi chú ngữ pháp - {d['name']}"
+    md = assemble(title, parts, lang, jid)
+    nid = x("INSERT INTO notes(title,source,md,created) VALUES(?,?,?,?)", (title, d["name"], md, time.time()))
+    return {"note_id": nid, "chapters": len(segs)}
+
+
+@app.post("/api/grammar/youtube")
+def grammar_youtube():
+    j = request.json or {}
+    if not (j.get("url") or j.get("transcript")):
+        return jsonify(error="Cần link YouTube hoặc transcript"), 400
+    return jsonify(job=start_job(job_youtube, j.get("url", ""), j.get("transcript", ""), j.get("lang", "vi")))
+
+
+@app.post("/api/grammar/book")
+def grammar_book():
+    j = request.json or {}
+    if not j.get("doc_id"):
+        return jsonify(error="Chọn tài liệu"), 400
+    return jsonify(job=start_job(job_book, j["doc_id"], j.get("lang", "vi"), j.get("focus", "")))
+
+
+@app.get("/api/notes")
+def notes_list():
+    return jsonify(q("SELECT id,title,source,created FROM notes ORDER BY id DESC"))
+
+
+@app.get("/api/notes/<int:nid>")
+def notes_get(nid):
+    n = q("SELECT * FROM notes WHERE id=?", (nid,), one=True)
+    return jsonify(n) if n else (jsonify(error="not found"), 404)
+
+
+@app.delete("/api/notes/<int:nid>")
+def notes_del(nid):
+    x("DELETE FROM notes WHERE id=?", (nid,))
+    return jsonify(ok=True)
+
+
+def md_to_docx(md, title):
+    import docx
+
+    d = docx.Document()
+
+    def add_runs(par, text):
+        for i, seg in enumerate(re.split(r"\*\*", text)):
+            r = par.add_run(seg.replace("`", ""))
+            r.bold = i % 2 == 1
+
+    lines = md.splitlines()
+    i = 0
+    while i < len(lines):
+        ln = lines[i]
+        m = re.match(r"^(#{1,4})\s+(.*)", ln)
+        if m:
+            d.add_heading(m.group(2).replace("**", ""), level=min(len(m.group(1)), 4) - 1 if len(m.group(1)) > 1 else 0)
+        elif ln.strip().startswith("|"):
+            rows = []
+            while i < len(lines) and lines[i].strip().startswith("|"):
+                cells = [c.strip() for c in lines[i].strip().strip("|").split("|")]
+                if not all(re.fullmatch(r":?-{2,}:?", c) for c in cells):
+                    rows.append(cells)
+                i += 1
+            i -= 1
+            if rows:
+                t = d.add_table(rows=len(rows), cols=max(len(r) for r in rows))
+                t.style = "Table Grid"
+                for ri, r in enumerate(rows):
+                    for ci, c in enumerate(r):
+                        t.cell(ri, ci).text = c.replace("**", "")
+        elif re.match(r"^\s*[-*]\s+", ln):
+            add_runs(d.add_paragraph(style="List Bullet"), re.sub(r"^\s*[-*]\s+", "", ln))
+        elif re.match(r"^\s*\d+[.)]\s+", ln):
+            add_runs(d.add_paragraph(style="List Number"), re.sub(r"^\s*\d+[.)]\s+", "", ln))
+        elif ln.strip() == "---":
+            pass
+        elif ln.strip():
+            add_runs(d.add_paragraph(), ln)
+        i += 1
+    buf = io.BytesIO()
+    d.save(buf)
+    return buf.getvalue()
+
+
+def _disposition(name, ext):
+    import unicodedata
+    from urllib.parse import quote
+
+    ascii_name = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode() or "note"
+    ascii_name = re.sub(r"[^\w\- ]+", "", ascii_name).strip() or "note"
+    return f"attachment; filename=\"{ascii_name}.{ext}\"; filename*=UTF-8''{quote(name)}.{ext}"
+
+
+@app.get("/api/notes/<int:nid>/download")
+def notes_download(nid):
+    n = q("SELECT * FROM notes WHERE id=?", (nid,), one=True)
+    if not n:
+        return jsonify(error="not found"), 404
+    safe = re.sub(r"[^\w\- ]+", "", n["title"])[:60].strip() or "note"
+    if request.args.get("fmt") == "docx":
+        return Response(md_to_docx(n["md"], n["title"]),
+                        mimetype="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                        headers={"Content-Disposition": _disposition(safe, "docx")})
+    return Response(n["md"], mimetype="text/markdown; charset=utf-8",
+                    headers={"Content-Disposition": _disposition(safe, "md")})
+
+
+# --------------------------------------------------------------------------- speaking room
+def speak_system(scenario, level, ctx, image_desc):
+    s = (
+        "You are a friendly, patient Dutch speaking partner and examiner for a learner whose CEFR level is "
+        f"{level}. The learner's instruction for this session:\n\"\"\"{scenario or 'Have a casual conversation.'}\"\"\"\n\n"
+        "Rules:\n- Speak Dutch at the learner's level (simple vocabulary, short turns of 1-3 sentences).\n"
+        "- Ask ONE question at a time and wait for the answer. Start the session yourself.\n"
+        "- If the learner role-plays or asks for an exam (e.g. past-tense story, picture description, interview), "
+        "behave exactly like that role/examiner, in character.\n"
+        "- Do NOT lecture or list corrections during the conversation; at most naturally rephrase a mistake correctly "
+        "in your reply. A detailed review happens when the learner ends the session.\n"
+        "- If the learner writes in English/Vietnamese, answer briefly in Dutch and invite them to try in Dutch.\n"
+    )
+    if image_desc:
+        s += ("\nThe learner is looking at a picture. Hidden description (do NOT read it out; use it to ask them to "
+              f"describe the picture and to ask follow-up questions):\n{image_desc}\n")
+    if ctx:
+        s += "\nCourse material from the learner's teacher. Align vocabulary/grammar/question styles with it:\n" + ctx
+    return s
+
+
+def clean_msgs(raw):
+    """Keep only well-formed chat turns {role: user|assistant, content: str}."""
+    return [{"role": m["role"], "content": m["content"]} for m in (raw if isinstance(raw, list) else [])
+            if isinstance(m, dict) and m.get("role") in ("user", "assistant") and isinstance(m.get("content"), str)]
+
+
+@app.post("/api/speak/chat")
+def speak_chat():
+    j = request.get_json(silent=True) or {}
+    msgs = clean_msgs(j.get("messages"))[-24:]
+    ctx = retrieve(j.get("doc_ids") or [], (j.get("scenario", "") + " " + (msgs[-1]["content"] if msgs else "")), k=3, maxchars=3500)
+    system = speak_system(j.get("scenario", ""), j.get("level", "A2"), ctx, j.get("image_desc", ""))
+    if not msgs:
+        msgs = [{"role": "user", "content": "(Start the session now.)"}]
+    try:
+        reply = llm([{"role": "system", "content": system}] + msgs, temperature=0.7, max_tokens=500)
+    except LLMError as e:
+        return jsonify(error=str(e)), 502
+    return jsonify(reply=reply.strip())
+
+
+@app.post("/api/speak/describe_image")
+def describe_image():
+    img = (request.json or {}).get("image", "")
+    if not img.startswith("data:image"):
+        return jsonify(error="Ảnh không hợp lệ"), 400
+    try:
+        text = llm([{"role": "user", "content": [
+            {"type": "text", "text": "Describe this picture in detail for a Dutch language exam examiner: people, "
+             "actions, objects, setting, colours, mood. 120-180 words, in English."},
+            {"type": "image_url", "image_url": {"url": img}}]}], temperature=0.2, max_tokens=500,
+            model=LLM_VISION_MODEL)
+    except LLMError as e:
+        return jsonify(error=str(e)), 502
+    return jsonify(description=text)
+
+
+@app.post("/api/speak/feedback")
+def speak_feedback():
+    j = request.get_json(silent=True) or {}
+    msgs = clean_msgs(j.get("messages"))
+    if not any(m["role"] == "user" for m in msgs):
+        return jsonify(error="Chưa có câu trả lời nào của bạn để chấm."), 400
+    transcript = "\n".join(("LEARNER: " if m["role"] == "user" else "EXAMINER: ") + m["content"] for m in msgs)
+    lang = LANGS.get(j.get("lang", "vi"), "Vietnamese")
+    msg = [
+        {"role": "system", "content": "You are a strict but kind Dutch examiner and teacher. Return ONLY JSON."},
+        {"role": "user", "content": (
+            f"Learner CEFR target level: {j.get('level','A2')}. Scenario: {j.get('scenario','')}\n\n"
+            "Review ONLY the LEARNER's lines in this speaking session (they may be speech-to-text, so ignore "
+            "punctuation/capitalisation). Write the review in " + lang + " (Dutch examples stay Dutch). JSON:\n"
+            "{\"markdown\": \"...\", \"drills\": [{\"nl\":\"\",\"tip\":\"\"}]}\n"
+            "'markdown' must contain these sections: '## Đánh giá tổng quan' (estimated CEFR level + score /10 for "
+            "grammar, vocabulary, fluency/coherence, task completion), '## Điểm tốt', '## Lỗi cần sửa' (a table: "
+            "what you said | correction | why/rule — quote the learner's real sentences), '## Từ vựng nâng cấp', "
+            "'## Phiên bản trả lời tốt hơn' (rewrite 2-3 of the learner's answers at their level), '## Kế hoạch tập lại'. "
+            "'drills' = 5 short Dutch sentences the learner should say out loud again (corrected versions of their own "
+            "mistakes), each with a short pronunciation/grammar tip.\n\nSESSION:\n" + transcript)},
+    ]
+    try:
+        data = parse_json(llm(msg, temperature=0.3, json_mode=True, max_tokens=3500))
+    except LLMError as e:
+        return jsonify(error=str(e)), 502
+    drills = [d for d in data.get("drills") or [] if isinstance(d, dict) and d.get("nl")]
+    return jsonify(markdown=str(data.get("markdown") or ""), drills=drills)
+
+
+# --------------------------------------------------------------------------- misc
+@app.get("/healthz")
+def healthz():
+    return jsonify(ok=True, llm=bool(LLM_KEY))
+
+
+@app.get("/api/status")
+def status():
+    return jsonify(llm=bool(LLM_KEY), model=LLM_MODEL)
+
+
+@app.get("/")
+def index():
+    return send_from_directory(app.static_folder, "index.html")
+
+
+if __name__ == "__main__":
+    # `python app.py` = same as: uvicorn asgi:asgi_app --reload
+    import uvicorn
+
+    uvicorn.run("asgi:asgi_app", host="127.0.0.1", port=int(os.environ.get("PORT", 5000)),
+                reload=True, reload_excludes=[".venv/*", "data/*"])

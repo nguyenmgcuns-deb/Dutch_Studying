@@ -1,0 +1,212 @@
+"""API tests. The LLM is mocked, so they run offline and need no GROQ_API_KEY."""
+import importlib
+import io
+import json
+import os
+import sys
+import time
+
+import pytest
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+
+
+@pytest.fixture()
+def mod(tmp_path, monkeypatch):
+    monkeypatch.setenv("DATA_DIR", str(tmp_path))
+    monkeypatch.setenv("GROQ_API_KEY", "test-key")
+    monkeypatch.delenv("APP_PASSWORD", raising=False)
+    import app as m
+    m = importlib.reload(m)
+    return m
+
+
+@pytest.fixture()
+def client(mod):
+    return mod.app.test_client()
+
+
+def fake_llm(reply):
+    def _f(messages, **kw):
+        return reply if isinstance(reply, str) else json.dumps(reply)
+    return _f
+
+
+def wait_job(client, jid, timeout=10):
+    end = time.time() + timeout
+    while time.time() < end:
+        j = client.get(f"/api/jobs/{jid}").get_json()
+        if j["status"] != "running":
+            return j
+        time.sleep(0.05)
+    raise AssertionError("job timed out")
+
+
+# ------------------------------------------------------------------ basics
+def test_no_hardcoded_key():
+    src = open(os.path.join(ROOT, "app.py"), encoding="utf-8").read()
+    assert "gsk_" not in src, "API key must come from the environment, never from source"
+
+
+def test_health_and_index(client):
+    assert client.get("/healthz").get_json()["ok"] is True
+    r = client.get("/")
+    assert r.status_code == 200 and b"Leer Nederlands" in r.data
+    for f in ("/app.js", "/style.css", "/mascot.js"):
+        assert client.get(f).status_code == 200
+
+
+def test_password(mod, monkeypatch):
+    monkeypatch.setattr(mod, "APP_PASSWORD", "s3cret")
+    c = mod.app.test_client()
+    assert c.get("/api/decks").status_code == 401
+    assert c.get("/healthz").status_code == 200
+    import base64
+    h = {"Authorization": "Basic " + base64.b64encode(b"x:s3cret").decode()}
+    assert c.get("/api/decks", headers=h).status_code == 200
+    bad = {"Authorization": "Basic " + base64.b64encode(b"x:nope").decode()}
+    assert c.get("/api/decks", headers=bad).status_code == 401
+
+
+# ------------------------------------------------------------------ decks & cards
+def test_deck_card_crud(client):
+    did = client.post("/api/decks", json={"name": "Test"}).get_json()["id"]
+    r = client.post(f"/api/decks/{did}/cards", json={"cards": [{"nl": "het huis", "en": "house"},
+                                                               {"nl": "", "en": "x"}, "garbage"]})
+    assert r.get_json()["added"] == 1
+    cid = r.get_json()["ids"][0]
+    client.post(f"/api/cards/{cid}/progress", json={"known": True})
+    client.post(f"/api/cards/{cid}/progress", json={"known": True})
+    decks = client.get("/api/decks").get_json()
+    assert decks[0]["n"] == 1 and decks[0]["known"] == 1
+    client.put(f"/api/cards/{cid}", json={"nl": "de fiets", "en": "bike", "example": "Ik fiets."})
+    d = client.get(f"/api/decks/{did}").get_json()
+    assert d["cards"][0]["nl"] == "de fiets" and d["cards"][0]["box"] == 2
+    client.post(f"/api/decks/{did}/reset")
+    assert client.get(f"/api/decks/{did}").get_json()["cards"][0]["box"] == 0
+    client.patch(f"/api/decks/{did}", json={"name": "Renamed"})
+    assert client.get(f"/api/decks/{did}").get_json()["name"] == "Renamed"
+    client.delete(f"/api/cards/{cid}")
+    client.delete(f"/api/decks/{did}")
+    assert client.get(f"/api/decks/{did}").status_code == 404
+
+
+def test_add_cards_to_missing_deck(client):
+    assert client.post("/api/decks/999/cards", json={"nl": "a", "en": "b"}).status_code == 404
+
+
+# ------------------------------------------------------------------ library
+def test_library(client):
+    lib = client.get("/api/library").get_json()
+    lvl = next(iter(lib)); topic = next(iter(lib[lvl]))
+    r = client.post("/api/library/add", json={"level": lvl, "topic": topic}).get_json()
+    assert r["added"] == len(lib[lvl][topic])
+    assert client.post("/api/library/add", json={"level": "Z9", "topic": "x"}).status_code == 404
+
+
+def test_library_generate_bad_n_and_filters(client, mod, monkeypatch):
+    monkeypatch.setattr(mod, "llm", fake_llm({"items": [{"nl": "de kat", "en": "cat"}, {"nl": "", "en": "x"}, 5]}))
+    r = client.post("/api/library/generate", json={"level": "A1", "topic": "dieren", "n": "abc"})
+    assert r.status_code == 200 and r.get_json()["added"] == 1
+
+
+# ------------------------------------------------------------------ import / translate
+def test_import_pairs_no_llm(client):
+    text = "huis = house\nfiets = bike\nbrood = bread\nkat = cat"
+    jid = client.post("/api/vocab/import", json={"text": text, "deck_name": "P"}).get_json()["job"]
+    j = wait_job(client, jid)
+    assert j["status"] == "done" and j["result"]["added"] == 4
+
+
+def test_import_word_list_with_bad_llm_items(client, mod, monkeypatch):
+    monkeypatch.setattr(mod, "llm", fake_llm({"items": [{"nl": "de hond", "en": "dog", "example": None},
+                                                         {"nl": 3, "en": "x"}, "junk"]}))
+    jid = client.post("/api/vocab/import", json={"text": "hond\nkat\nmuis"}).get_json()["job"]
+    j = wait_job(client, jid)
+    assert j["status"] == "done" and j["result"]["added"] == 1
+
+
+def test_translate_validation(client, mod, monkeypatch):
+    assert client.post("/api/translate", json={"words": [1, None, " "]}).status_code == 400
+    monkeypatch.setattr(mod, "llm", fake_llm({"items": [{"nl": "het boek", "en": "book", "example": "Ik lees."}]}))
+    r = client.post("/api/translate", json={"words": ["boek"]}).get_json()
+    assert r["items"][0]["en"] == "book"
+
+
+def test_parse_pairs():
+    import app as m
+    pairs, singles = m.parse_pairs("a = b\nc\td\nlonely")
+    assert pairs == [["a", "b"], ["c", "d"]] and singles == ["lonely"]
+
+
+# ------------------------------------------------------------------ docs + exam
+def test_docs_and_exam(client, mod, monkeypatch):
+    r = client.post("/api/docs/upload", data={"file": (io.BytesIO(("Hoofdstuk 1\n" + "Ik ben, jij bent. " * 20).encode()), "les.txt")},
+                    content_type="multipart/form-data")
+    did = r.get_json()["id"]
+    assert client.get(f"/api/docs/{did}").get_json()["name"] == "les.txt"
+    monkeypatch.setattr(mod, "llm", fake_llm({"questions": [
+        {"type": "mcq", "q": "Ik ___ student.", "options": ["ben", "bent", "is"], "answer": "ben"},
+        {"type": "mcq", "q": "Jij ___", "options": ["ben", "bent"], "answer": "B"},
+        {"type": "mcq", "q": "broken", "options": ["a", "b"], "answer": 9},
+        {"type": "fill", "q": "Wij ___ thuis.", "answer": "zijn"},
+        {"q": ""}, "junk"]}))
+    qs = client.post("/api/exam", json={"doc_ids": [did], "n": "x"}).get_json()["questions"]
+    assert [q["answer"] for q in qs] == [0, 1, "zijn"]
+    assert client.post("/api/exam", json={"doc_ids": []}).status_code == 400
+    assert client.post("/api/exam", json={"doc_ids": ["abc"]}).status_code == 400
+    client.delete(f"/api/docs/{did}")
+    assert client.get(f"/api/docs/{did}").status_code == 404
+
+
+def test_upload_empty_file(client):
+    r = client.post("/api/docs/upload", data={"file": (io.BytesIO(b"hi"), "x.txt")}, content_type="multipart/form-data")
+    assert r.status_code == 400
+
+
+# ------------------------------------------------------------------ grammar notes
+def test_grammar_transcript_and_download(client, mod, monkeypatch):
+    monkeypatch.setattr(mod, "llm", fake_llm("### De werkwoorden\n- **zijn** = to be\n\n| a | b |\n|---|---|\n| 1 | 2 |"))
+    jid = client.post("/api/grammar/youtube", json={"transcript": "Vandaag leren we zijn. Ik ben. Jij bent."}).get_json()["job"]
+    j = wait_job(client, jid)
+    assert j["status"] == "done", j
+    nid = j["result"]["note_id"]
+    assert client.get(f"/api/notes/{nid}").status_code == 200
+    md = client.get(f"/api/notes/{nid}/download")
+    assert md.status_code == 200 and "attachment" in md.headers["Content-Disposition"]
+    dx = client.get(f"/api/notes/{nid}/download?fmt=docx")
+    assert dx.status_code == 200 and dx.data[:2] == b"PK"
+    client.delete(f"/api/notes/{nid}")
+    assert client.get(f"/api/notes/{nid}").status_code == 404
+
+
+def test_yt_id():
+    import app as m
+    assert m.yt_id("https://www.youtube.com/watch?v=abc123") == "abc123"
+    assert m.yt_id("https://youtu.be/xyz?t=3") == "xyz"
+    assert m.yt_id("https://www.youtube.com/shorts/sss") == "sss"
+    assert m.yt_id("https://example.com") == ""
+
+
+# ------------------------------------------------------------------ speaking
+def test_speak(client, mod, monkeypatch):
+    monkeypatch.setattr(mod, "llm", fake_llm("Hallo! Hoe gaat het?"))
+    r = client.post("/api/speak/chat", json={"messages": [{"role": "user", "content": "hoi"}, {"role": "x"}, "junk"]})
+    assert r.get_json()["reply"] == "Hallo! Hoe gaat het?"
+    assert client.post("/api/speak/feedback", json={"messages": []}).status_code == 400
+    monkeypatch.setattr(mod, "llm", fake_llm({"markdown": "## ok", "drills": [{"nl": "Ik ben moe."}, "junk", {"tip": "x"}]}))
+    r = client.post("/api/speak/feedback", json={"messages": [{"role": "user", "content": "ik ben moe"}]}).get_json()
+    assert r["markdown"] == "## ok" and len(r["drills"]) == 1
+    assert client.post("/api/speak/describe_image", json={"image": "nope"}).status_code == 400
+
+
+def test_llm_missing_key(client, mod, monkeypatch):
+    monkeypatch.setattr(mod, "LLM_KEY", "")
+    r = client.post("/api/speak/chat", json={"messages": []})
+    assert r.status_code == 502 and "GROQ_API_KEY" in r.get_json()["error"]
+
+
+def test_asgi_entrypoint_imports():
+    import asgi
+    assert callable(asgi.asgi_app)

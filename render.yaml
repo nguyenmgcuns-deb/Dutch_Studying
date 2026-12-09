@@ -1,0 +1,18 @@
+services:
+  - type: web
+    name: leer-nederlands
+    runtime: python
+    plan: free
+    buildCommand: pip install -r requirements.txt
+    # 1 worker: background jobs (grammar notes, imports) are tracked in memory
+    startCommand: uvicorn asgi:asgi_app --host 0.0.0.0 --port $PORT --workers 1 --timeout-keep-alive 75
+    healthCheckPath: /healthz
+    envVars:
+      - key: PYTHON_VERSION
+        value: 3.12.7
+      - key: GROQ_API_KEY
+        sync: false
+      - key: APP_PASSWORD
+        sync: false
+      - key: LLM_MODEL
+        value: llama-3.3-70b-versatile

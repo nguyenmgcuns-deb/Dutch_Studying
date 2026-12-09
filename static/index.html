@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Leer Nederlands – Học tiếng Hà Lan</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='100' height='33' fill='%23AE1C28'/><rect y='33' width='100' height='34' fill='%23fff'/><rect y='67' width='100' height='33' fill='%2321468B'/></svg>">
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand"><span class="flag"><i></i><i></i><i></i></span> Leer Nederlands <small>🎄 Kerst</small></div>
+  <nav id="nav">
+    <button data-tab="vocab">📇 Từ vựng</button>
+    <button data-tab="library">📚 Thư viện từ</button>
+    <button data-tab="grammar">📝 Ngữ pháp</button>
+    <button data-tab="speak">🎙️ Luyện nói AI</button>
+    <button data-tab="docs">📂 Tài liệu &amp; đề thi</button>
+  </nav>
+  <div id="llmstatus" class="llm"></div>
+</header>
+<main id="view"></main>
+<div id="modal" class="modal hidden"><div class="modal-box"><button class="x" id="modalClose" aria-label="Đóng">✕</button><div id="modalBody"></div></div></div>
+<div id="toast" class="toast hidden"></div>
+<script src="/mascot.js"></script>
+<script src="/app.js"></script>
+</body>
+</html>
