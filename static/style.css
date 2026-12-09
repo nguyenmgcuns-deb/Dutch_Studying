@@ -9,6 +9,7 @@ body{margin:0;background:var(--bg) radial-gradient(circle at 10% 0%,rgba(255,182
 nav{display:flex;gap:4px;flex-wrap:wrap;flex:1}
 nav button{border:0;background:none;color:var(--ink);padding:7px 10px;font-size:15px;border-radius:999px;cursor:pointer;font:inherit;font-weight:600}
 nav button:hover{background:var(--soft)}nav button.on{background:var(--accent);color:#fff}
+.voice{font-size:12px;padding:4px 6px;border-radius:8px;max-width:190px}
 .llm{font-size:12px;margin-left:auto;color:var(--mute)}.llm.bad{color:var(--bad);font-weight:600}
 main{max-width:1080px;margin:0 auto;padding:22px 18px 80px}
 h1{font-size:26px;margin:0 0 4px}h2{font-size:20px;margin:22px 0 10px}h3{margin:14px 0 6px}

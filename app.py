@@ -9,6 +9,8 @@ Env vars:
   DATA_DIR                     where the SQLite DB lives (default ./data)
   YT_PROXY                     optional proxy URL for YouTube transcript fetching
 """
+import asyncio
+import hashlib
 import hmac
 import html as htmllib
 import io
@@ -22,7 +24,7 @@ import uuid
 from urllib.parse import parse_qs, urlparse
 
 import requests
-from flask import Flask, Response, jsonify, request, send_from_directory
+from flask import Flask, Response, jsonify, request, send_file, send_from_directory
 
 BASE = os.path.dirname(os.path.abspath(__file__))
 
@@ -977,6 +979,49 @@ def speak_feedback():
         return jsonify(error=str(e)), 502
     drills = [d for d in data.get("drills") or [] if isinstance(d, dict) and d.get("nl")]
     return jsonify(markdown=str(data.get("markdown") or ""), drills=drills)
+
+
+# --------------------------------------------------------------------------- text to speech (natural Dutch voices)
+# Microsoft neural voices via edge-tts (free, no key). Female NL voices first; the browser voice is the fallback.
+TTS_VOICES = {
+    "nl-NL-FennaNeural": "Fenna (nữ, Hà Lan)",
+    "nl-NL-ColetteNeural": "Colette (nữ, Hà Lan)",
+    "nl-BE-DenaNeural": "Dena (nữ, Bỉ/Vlaams)",
+    "nl-NL-MaartenNeural": "Maarten (nam, Hà Lan)",
+}
+TTS_DEFAULT = "nl-NL-FennaNeural"
+TTS_DIR = os.path.join(DATA_DIR, "tts")
+os.makedirs(TTS_DIR, exist_ok=True)
+
+
+@app.get("/api/tts/voices")
+def tts_voices():
+    return jsonify(default=TTS_DEFAULT, voices=[{"id": k, "name": v} for k, v in TTS_VOICES.items()])
+
+
+@app.get("/api/tts")
+def tts():
+    text = re.sub(r"\s+", " ", request.args.get("t", "")).strip()[:1500]
+    if not text:
+        return jsonify(error="Thiếu text"), 400
+    voice = request.args.get("v", TTS_DEFAULT)
+    if voice not in TTS_VOICES:
+        voice = TTS_DEFAULT
+    pct = to_int(request.args.get("r"), 0, -50, 50)  # speed in percent, e.g. -10 = 10% slower
+    rate = f"{pct:+d}%"
+    key = hashlib.sha256(f"{voice}|{rate}|{text}".encode()).hexdigest()[:32]
+    path = os.path.join(TTS_DIR, key + ".mp3")
+    if not os.path.isfile(path):
+        try:
+            import edge_tts
+
+            tmp = path + f".{uuid.uuid4().hex[:6]}.part"
+            asyncio.run(edge_tts.Communicate(text, voice, rate=rate).save(tmp))
+            os.replace(tmp, path)
+        except Exception as e:  # noqa: BLE001
+            return jsonify(error=f"TTS lỗi: {str(e)[:200]}"), 502
+    r = send_file(path, mimetype="audio/mpeg", max_age=86400)
+    return r
 
 
 # --------------------------------------------------------------------------- misc

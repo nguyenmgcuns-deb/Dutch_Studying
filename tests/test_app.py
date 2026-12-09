@@ -210,3 +210,28 @@ def test_llm_missing_key(client, mod, monkeypatch):
 def test_asgi_entrypoint_imports():
     import asgi
     assert callable(asgi.asgi_app)
+
+
+# ------------------------------------------------------------------ text to speech
+def test_tts(client, monkeypatch):
+    import types
+    calls = []
+
+    class FakeComm:
+        def __init__(self, text, voice, rate):
+            calls.append((text, voice, rate))
+
+        async def save(self, path):
+            open(path, "wb").write(b"ID3fake-mp3")
+
+    monkeypatch.setitem(sys.modules, "edge_tts", types.SimpleNamespace(Communicate=FakeComm))
+    v = client.get("/api/tts/voices").get_json()
+    assert v["default"] == "nl-NL-FennaNeural" and any(x["id"] == "nl-NL-ColetteNeural" for x in v["voices"])
+    r = client.get("/api/tts?t=Goedemorgen&r=-10")
+    assert r.status_code == 200 and r.mimetype == "audio/mpeg" and r.data.startswith(b"ID3")
+    assert calls == [("Goedemorgen", "nl-NL-FennaNeural", "-10%")]
+    client.get("/api/tts?t=Goedemorgen&r=-10")  # cached: no second synthesis
+    assert len(calls) == 1
+    client.get("/api/tts?t=Hoi&v=evil-voice&r=999")  # unknown voice -> default, rate clamped
+    assert calls[-1] == ("Hoi", "nl-NL-FennaNeural", "+50%")
+    assert client.get("/api/tts?t=").status_code == 400

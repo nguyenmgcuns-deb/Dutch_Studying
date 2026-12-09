@@ -32,22 +32,54 @@ $("#modalClose").onclick = closeModal;
 $("#modal").addEventListener("mousedown", e => { if (e.target.id === "modal") closeModal(); });
 
 /* ---------- text to speech (Dutch) ---------- */
+/* Natural neural voice from the server (/api/tts, default Fenna = female, Netherlands).
+   "browser" = the OS/browser voice, also used automatically if the server voice fails. */
+let ttsVoice = localStorage.getItem("ttsVoice") || "nl-NL-FennaNeural";
 let nlVoice = null, warned = false;
+const FEMALE = /fenna|colette|dena|ellen|claire|google nederlands|female|vrouw/i;
 function loadVoices() {
   if (!("speechSynthesis" in window)) return;
-  const v = speechSynthesis.getVoices();
-  nlVoice = v.find(x => x.lang === "nl-NL") || v.find(x => x.lang.toLowerCase().startsWith("nl")) || null;
+  const nl = speechSynthesis.getVoices().filter(x => x.lang.replace("_", "-").toLowerCase().startsWith("nl"));
+  const nlNL = nl.filter(x => /nl-nl/i.test(x.lang.replace("_", "-")));
+  // prefer: female Netherlands voice > any Netherlands voice > female Flemish > any Dutch
+  nlVoice = nlNL.find(x => FEMALE.test(x.name)) || nlNL[0] || nl.find(x => FEMALE.test(x.name)) || nl[0] || null;
 }
 if ("speechSynthesis" in window) { speechSynthesis.onvoiceschanged = loadVoices; loadVoices(); }
-const stopSpeech = () => { if ("speechSynthesis" in window) speechSynthesis.cancel(); };
-function say(text, rate = 0.9) {
-  if (!("speechSynthesis" in window)) return toast("Trình duyệt không hỗ trợ giọng đọc.");
-  speechSynthesis.cancel();
+const player = new Audio();
+let sayDone = null;
+const stopSpeech = () => { player.pause(); if ("speechSynthesis" in window) speechSynthesis.cancel(); if (sayDone) { sayDone(); sayDone = null; } };
+function sayBrowser(text, rate, done) {
+  if (!("speechSynthesis" in window)) { toast("Trình duyệt không hỗ trợ giọng đọc."); return done(); }
   const u = new SpeechSynthesisUtterance(text);
   u.lang = "nl-NL"; u.rate = rate; if (nlVoice) u.voice = nlVoice;
+  u.onend = u.onerror = done;
   speechSynthesis.speak(u);
   if (!nlVoice && !warned) { warned = true; toast("Máy chưa có giọng Hà Lan – cài 'Dutch (Netherlands)' trong cài đặt giọng nói của hệ điều hành để nghe chuẩn hơn."); }
 }
+/* Returns a promise that resolves when the sentence has finished (or was interrupted). */
+function say(text, rate = 0.9) {
+  stopSpeech();
+  return new Promise(resolve => {
+    sayDone = resolve;
+    const done = () => { if (sayDone === resolve) sayDone = null; resolve(); };
+    if (ttsVoice === "browser") return sayBrowser(text, rate, done);
+    const pct = Math.round((rate - 1) * 100);
+    player.src = `/api/tts?v=${encodeURIComponent(ttsVoice)}&r=${pct}&t=${encodeURIComponent(text)}`;
+    player.onended = done;
+    player.onerror = () => { if (sayDone === resolve) sayBrowser(text, rate, done); };
+    player.play().catch(err => { if (err.name !== "AbortError" && sayDone === resolve) sayBrowser(text, rate, done); });
+  });
+}
+function voicePicker() {
+  const sel = $("#voiceSel"); if (!sel) return;
+  api("/api/tts/voices").then(r => {
+    sel.innerHTML = r.voices.map(v => `<option value="${esc(v.id)}">🔊 ${esc(v.name)}</option>`).join("") + '<option value="browser">🔊 Giọng của trình duyệt</option>';
+    sel.value = [...sel.options].some(o => o.value === ttsVoice) ? ttsVoice : r.default;
+    ttsVoice = sel.value;
+  }).catch(() => { sel.innerHTML = '<option value="browser">🔊 Giọng của trình duyệt</option>'; ttsVoice = "browser"; });
+  sel.onchange = () => { ttsVoice = sel.value; localStorage.setItem("ttsVoice", ttsVoice); say("Hallo! Ik ben je Nederlandse lerares."); };
+}
+voicePicker();
 const spk = t => `<button class="spk" data-say="${esc(t)}" title="Nghe">🔊</button>`;
 document.addEventListener("click", e => { const b = e.target.closest("[data-say]"); if (b) { e.stopPropagation(); say(b.dataset.say); } });
 
@@ -270,7 +302,7 @@ async function libraryView() {
       <h2>✨ AI tạo thêm từ theo level + chủ đề</h2><div class="card"><div class="row"><select id="gLvl">${Object.keys(lib).map(l => `<option ${l === lvl ? "selected" : ""}>${l}</option>`).join("")}</select><input id="gTopic" placeholder="chủ đề, vd. bij de bank / IT & software" style="flex:1"><input id="gN" type="number" value="20" min="5" max="40" style="width:80px"><button class="b pri" id="gGo">Tạo bộ thẻ</button></div><div id="gOut"></div></div>`;
     $$("[data-l]").forEach(b => b.onclick = () => { lvl = b.dataset.l; draw(); });
     $$("[data-add]").forEach(b => b.onclick = async () => { const r = await api("/api/library/add", { json: { level: lvl, topic: b.dataset.add } }); toast(`Đã thêm ${r.added} từ`); deckView(r.deck_id); });
-    $$("[data-view]").forEach(b => b.onclick = () => { const t = b.dataset.view; $("#topicBox").innerHTML = `<div class="card"><div class="row sp"><h3 style="margin:0">${esc(lvl)} · ${esc(t)}</h3><button class="b" id="rdAll">🔊 Đọc tất cả</button></div><table><tbody>${topics[t].map(w => `<tr><td>${spk(w.nl)}</td><td><b>${esc(w.nl)}</b></td><td>${esc(w.en)}</td></tr>`).join("")}</tbody></table></div>`; $("#rdAll").onclick = async () => { for (const w of topics[t]) { say(w.nl); await sleep(1600); } }; $("#topicBox").scrollIntoView({ behavior: "smooth" }); });
+    $$("[data-view]").forEach(b => b.onclick = () => { const t = b.dataset.view; $("#topicBox").innerHTML = `<div class="card"><div class="row sp"><h3 style="margin:0">${esc(lvl)} · ${esc(t)}</h3><button class="b" id="rdAll">🔊 Đọc tất cả</button></div><table><tbody>${topics[t].map(w => `<tr><td>${spk(w.nl)}</td><td><b>${esc(w.nl)}</b></td><td>${esc(w.en)}</td></tr>`).join("")}</tbody></table></div>`; $("#rdAll").onclick = async () => { for (const w of topics[t]) { await say(w.nl); await sleep(400); } }; $("#topicBox").scrollIntoView({ behavior: "smooth" }); });
     $("#gGo").onclick = async () => { const topic = $("#gTopic").value.trim(); if (!topic) return toast("Nhập chủ đề"); $("#gGo").disabled = true; $("#gOut").innerHTML = '<div class="prog">AI đang tạo…</div>'; try { const r = await api("/api/library/generate", { json: { level: $("#gLvl").value, topic, n: +$("#gN").value } }); deckView(r.deck_id); } catch (e) { $("#gOut").innerHTML = `<div class="err">${esc(e.message)}</div>`; $("#gGo").disabled = false; } };
   };
   draw();
