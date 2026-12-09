@@ -404,11 +404,26 @@ def cards_progress(cid):
 
 
 def job_examples(jid, did, overwrite, level):
+    deck = q("SELECT name FROM decks WHERE id=?", (did,), one=True) or {"name": ""}
     cards = q("SELECT id,nl,en,example FROM cards WHERE deck_id=? ORDER BY id", (did,))
     todo = [c for c in cards if overwrite or not (c["example"] or "").strip()]
-    if not todo:
-        return {"updated": 0}
     updated = 0
+    # 1) curated library sentences first: instant, no AI key needed
+    builtin, rest = builtin_examples(), []
+    for c in todo:
+        ex = builtin.get(c["nl"].lower())
+        if ex and ex != c["example"]:
+            x("UPDATE cards SET example=? WHERE id=?", (ex, c["id"]))
+            updated += 1
+        elif not ex:
+            rest.append(c)
+    todo = rest
+    if not todo:
+        return {"updated": updated}
+    # the deck name usually holds level + topic, e.g. "A1 · Eten & drinken"
+    topic = re.sub(r"\b(A1|A2|B1|B2)\b|·|\(AI\)", " ", deck["name"]).strip()
+    topic_rule = (f" Every sentence must fit the deck's topic '{topic}' (a typical situation for that topic)."
+                  if topic else "")
     for i in range(0, len(todo), 25):
         batch = todo[i:i + 25]
         prog(jid, f"Đang viết câu ví dụ {min(i + 25, len(todo))}/{len(todo)}…")
@@ -417,7 +432,7 @@ def job_examples(jid, did, overwrite, level):
             {"role": "system", "content": "You are a friendly Dutch teacher writing flashcards. Return ONLY JSON."},
             {"role": "user", "content": (
                 "Write one example sentence for each numbered Dutch word below (the English meaning is given so you "
-                "use the right sense). " + example_rule(level) + "\nJSON: {\"items\":[{\"i\":1,\"example\":\"\"}]} "
+                "use the right sense). " + example_rule(level) + topic_rule + "\nJSON: {\"items\":[{\"i\":1,\"example\":\"\"}]} "
                 "with one item per number.\n\n" + lines)},
         ]
         data = parse_json(llm(msg, temperature=0.3, json_mode=True))
@@ -608,7 +623,8 @@ def translate():
 def library():
     out = {}
     for lvl, topics in WORDLISTS.items():
-        out[lvl] = {t: [{"nl": a, "en": b} for a, b in words] for t, words in topics.items()}
+        out[lvl] = {t: [{"nl": w[0], "en": w[1], "example": w[2] if len(w) > 2 else ""} for w in words]
+                    for t, words in topics.items()}
     return jsonify(out)
 
 
@@ -620,9 +636,33 @@ def library_add():
     if words is None:
         return jsonify(error="Không có topic này"), 404
     did = x("INSERT INTO decks(name,created) VALUES(?,?)", (f"{lvl} · {topic}", time.time()))
-    for a, b in words:
-        x("INSERT INTO cards(deck_id,nl,en,created) VALUES(?,?,?,?)", (did, a, b, time.time()))
+    for w in words:
+        x("INSERT INTO cards(deck_id,nl,en,example,created) VALUES(?,?,?,?,?)",
+          (did, w[0], w[1], w[2] if len(w) > 2 else "", time.time()))
     return jsonify(deck_id=did, added=len(words))
+
+
+def builtin_examples():
+    """{dutch word (lowercase): example} from the curated library word lists."""
+    return {w[0].lower(): w[2] for topics in WORDLISTS.values() for words in topics.values()
+            for w in words if len(w) > 2 and w[2]}
+
+
+def backfill_library_examples():
+    """Decks created from the library before examples existed: fill their empty examples (no AI needed)."""
+    ex = builtin_examples()
+    c = db()
+    try:
+        rows = c.execute("SELECT id,nl FROM cards WHERE COALESCE(TRIM(example),'')=''").fetchall()
+        for r in rows:
+            if r["nl"].lower() in ex:
+                c.execute("UPDATE cards SET example=? WHERE id=?", (ex[r["nl"].lower()], r["id"]))
+        c.commit()
+    finally:
+        c.close()
+
+
+backfill_library_examples()
 
 
 @app.post("/api/library/generate")

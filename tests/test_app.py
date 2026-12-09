@@ -241,19 +241,42 @@ def test_tts(client, monkeypatch):
 def test_deck_examples(client, mod, monkeypatch):
     did = client.post("/api/decks", json={"name": "A1 · Eten"}).get_json()["id"]
     client.post(f"/api/decks/{did}/cards", json={"cards": [
-        {"nl": "het brood", "en": "bread"}, {"nl": "de melk", "en": "milk", "example": "Oud voorbeeld."}]})
+        {"nl": "de giraf", "en": "giraffe"}, {"nl": "de olifant", "en": "elephant", "example": "Oud voorbeeld."}]})
     prompts = []
 
     def fake(messages, **kw):
         prompts.append(messages[-1]["content"])
-        return json.dumps({"items": [{"i": 1, "example": "Ik eet brood bij het ontbijt."},
+        return json.dumps({"items": [{"i": 1, "example": "Ik zie een giraf in de dierentuin."},
                                      {"i": 2, "example": "Wil je melk in je koffie?"}, {"i": 99, "example": "x"}, "junk"]})
     monkeypatch.setattr(mod, "llm", fake)
     j = wait_job(client, client.post(f"/api/decks/{did}/examples", json={"level": "A1"}).get_json()["job"])
     assert j["status"] == "done" and j["result"]["updated"] == 1  # only the empty card is filled
-    assert "Level A1" in prompts[0] and "het brood" in prompts[0] and "de melk" not in prompts[0]
+    assert "Level A1" in prompts[0] and "de giraf" in prompts[0] and "de olifant" not in prompts[0]
     ex = {c["nl"]: c["example"] for c in client.get(f"/api/decks/{did}").get_json()["cards"]}
-    assert ex == {"het brood": "Ik eet brood bij het ontbijt.", "de melk": "Oud voorbeeld."}
+    assert ex == {"de giraf": "Ik zie een giraf in de dierentuin.", "de olifant": "Oud voorbeeld."}
     j = wait_job(client, client.post(f"/api/decks/{did}/examples", json={"overwrite": True}).get_json()["job"])
     assert j["result"]["updated"] == 2
     assert client.post("/api/decks/999/examples", json={}).status_code == 404
+
+
+def test_library_has_examples_for_every_word(client):
+    lib = client.get("/api/library").get_json()
+    words = [w for lvl in lib.values() for t in lvl.values() for w in t]
+    assert len(words) > 200 and all(w["example"].strip() for w in words)
+    r = client.post("/api/library/add", json={"level": "A1", "topic": "Eten & drinken"}).get_json()
+    cards = client.get(f"/api/decks/{r['deck_id']}").get_json()["cards"]
+    assert all(c["example"] for c in cards)
+
+
+def test_old_library_decks_are_backfilled_without_ai(client, mod, monkeypatch):
+    did = client.post("/api/decks", json={"name": "A1 · Begroetingen"}).get_json()["id"]
+    client.post(f"/api/decks/{did}/cards", json={"cards": [{"nl": "hallo", "en": "hello"}, {"nl": "de kat", "en": "cat"}]})
+    mod.backfill_library_examples()  # runs at startup
+    ex = {c["nl"]: c["example"] for c in client.get(f"/api/decks/{did}").get_json()["cards"]}
+    assert ex["hallo"] == "Hallo, hoe gaat het met je?" and ex["de kat"] == ""
+    # the button: built-in sentences need no AI; only unknown words go to the AI, with the deck topic
+    prompts = []
+    monkeypatch.setattr(mod, "llm", lambda m, **kw: prompts.append(m[-1]["content"]) or json.dumps({"items": [{"i": 1, "example": "De kat slaapt op de bank."}]}))
+    j = wait_job(client, client.post(f"/api/decks/{did}/examples", json={}).get_json()["job"])
+    assert j["status"] == "done" and j["result"]["updated"] == 1
+    assert "Begroetingen" in prompts[0] and "hallo" not in prompts[0]

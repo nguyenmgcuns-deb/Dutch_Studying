@@ -9,16 +9,20 @@
 </head>
 <body>
 <header class="top">
-  <div class="brand"><span class="flag"><i></i><i></i><i></i></span> Leer Nederlands <small>🎄 Kerst</small></div>
+  <div class="topbar">
+    <div class="brand"><span class="flag"><i></i><i></i><i></i></span> Leer Nederlands <small>🎄 Kerst</small></div>
+    <div class="tools">
+      <div id="llmstatus" class="llm"></div>
+      <select id="voiceSel" class="voice" title="Giọng đọc tiếng Hà Lan"><option>🔊 …</option></select>
+    </div>
+  </div>
   <nav id="nav">
-    <button data-tab="vocab">📇 Từ vựng</button>
-    <button data-tab="library">📚 Thư viện từ</button>
-    <button data-tab="grammar">📝 Ngữ pháp</button>
-    <button data-tab="speak">🎙️ Luyện nói AI</button>
-    <button data-tab="docs">📂 Tài liệu &amp; đề thi</button>
+    <button data-tab="vocab"><span class="ic">📇</span><span>Từ vựng</span></button>
+    <button data-tab="library"><span class="ic">📚</span><span>Thư viện từ</span></button>
+    <button data-tab="grammar"><span class="ic">📝</span><span>Ngữ pháp</span></button>
+    <button data-tab="speak"><span class="ic">🎙️</span><span>Luyện nói AI</span></button>
+    <button data-tab="docs"><span class="ic">📂</span><span>Tài liệu &amp; đề thi</span></button>
   </nav>
-  <div id="llmstatus" class="llm"></div>
-  <select id="voiceSel" class="voice" title="Giọng đọc tiếng Hà Lan"><option>🔊 …</option></select>
 </header>
 <main id="view"></main>
 <div id="modal" class="modal hidden"><div class="modal-box"><button class="x" id="modalClose" aria-label="Đóng">✕</button><div id="modalBody"></div></div></div>

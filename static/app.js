@@ -127,7 +127,7 @@ function go(tab) {
   location.hash = tab; view.innerHTML = ""; tabs[tab]();
 }
 $("#nav").addEventListener("click", e => { const b = e.target.closest("button"); if (b) go(b.dataset.tab); });
-api("/api/status").then(s => { const el = $("#llmstatus"); if (!s.llm) { el.textContent = "⚠ Chưa có GROQ_API_KEY – các tính năng AI sẽ không chạy"; el.classList.add("bad"); } else el.textContent = "AI: " + s.model; }).catch(() => { });
+api("/api/status").then(s => { const el = $("#llmstatus"); if (!s.llm) { el.textContent = "⚠ Chưa có GROQ_API_KEY"; el.title = "Các tính năng AI sẽ không chạy. Thêm GROQ_API_KEY vào file .env rồi khởi động lại server."; el.classList.add("bad"); } else { el.textContent = "✓ AI sẵn sàng"; el.title = "Model: " + s.model; } }).catch(() => { });
 
 /* =====================================================================
    1. VOCAB
@@ -314,7 +314,7 @@ async function libraryView() {
       <h2>✨ AI tạo thêm từ theo level + chủ đề</h2><div class="card"><div class="row"><select id="gLvl">${Object.keys(lib).map(l => `<option ${l === lvl ? "selected" : ""}>${l}</option>`).join("")}</select><input id="gTopic" placeholder="chủ đề, vd. bij de bank / IT & software" style="flex:1"><input id="gN" type="number" value="20" min="5" max="40" style="width:80px"><button class="b pri" id="gGo">Tạo bộ thẻ</button></div><div id="gOut"></div></div>`;
     $$("[data-l]").forEach(b => b.onclick = () => { lvl = b.dataset.l; draw(); });
     $$("[data-add]").forEach(b => b.onclick = async () => { const r = await api("/api/library/add", { json: { level: lvl, topic: b.dataset.add } }); toast(`Đã thêm ${r.added} từ`); deckView(r.deck_id); });
-    $$("[data-view]").forEach(b => b.onclick = () => { const t = b.dataset.view; $("#topicBox").innerHTML = `<div class="card"><div class="row sp"><h3 style="margin:0">${esc(lvl)} · ${esc(t)}</h3><button class="b" id="rdAll">🔊 Đọc tất cả</button></div><table><tbody>${topics[t].map(w => `<tr><td>${spk(w.nl)}</td><td><b>${esc(w.nl)}</b></td><td>${esc(w.en)}</td></tr>`).join("")}</tbody></table></div>`; $("#rdAll").onclick = async () => { for (const w of topics[t]) { await say(w.nl); await sleep(400); } }; $("#topicBox").scrollIntoView({ behavior: "smooth" }); });
+    $$("[data-view]").forEach(b => b.onclick = () => { const t = b.dataset.view; $("#topicBox").innerHTML = `<div class="card"><div class="row sp"><h3 style="margin:0">${esc(lvl)} · ${esc(t)}</h3><button class="b" id="rdAll">🔊 Đọc tất cả</button></div><table><tbody>${topics[t].map(w => `<tr><td>${spk(w.nl)}</td><td><b>${esc(w.nl)}</b></td><td>${esc(w.en)}</td><td>${w.example ? esc(w.example) + " " + spk(w.example) : ""}</td></tr>`).join("")}</tbody></table></div>`; $("#rdAll").onclick = async () => { for (const w of topics[t]) { await say(w.nl); await sleep(400); } }; $("#topicBox").scrollIntoView({ behavior: "smooth" }); });
     $("#gGo").onclick = async () => { const topic = $("#gTopic").value.trim(); if (!topic) return toast("Nhập chủ đề"); $("#gGo").disabled = true; $("#gOut").innerHTML = '<div class="prog">AI đang tạo…</div>'; try { const r = await api("/api/library/generate", { json: { level: $("#gLvl").value, topic, n: +$("#gN").value } }); deckView(r.deck_id); } catch (e) { $("#gOut").innerHTML = `<div class="err">${esc(e.message)}</div>`; $("#gGo").disabled = false; } };
   };
   draw();

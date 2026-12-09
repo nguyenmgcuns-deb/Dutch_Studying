@@ -2,15 +2,29 @@
 @media (prefers-color-scheme:dark){:root{--bg:#1f0f18;--card:#2b1623;--ink:#fde8f1;--mute:#c79db0;--line:#4d2640;--soft:#3a1a2c;--accent:#f06595;--accent2:#f783ac}}
 *{box-sizing:border-box}
 body{margin:0;background:var(--bg) radial-gradient(circle at 10% 0%,rgba(255,182,212,.35),transparent 40%) fixed;color:var(--ink);font:16px/1.55 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
-.top{display:flex;align-items:center;gap:18px;flex-wrap:wrap;padding:10px 22px;background:var(--card);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:5}
+.top{background:var(--card);border-bottom:1px solid var(--line);position:sticky;top:0;z-index:5}
+.topbar{max-width:1080px;margin:0 auto;padding:10px 18px 6px;display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap}
+.tools{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
 .brand{font-weight:800;font-size:19px;display:flex;align-items:center;gap:10px;color:var(--accent2)}.brand small{font-size:12px;font-weight:700;color:#fff;background:var(--green);padding:2px 8px;border-radius:999px}
 .flag{display:inline-flex;flex-direction:column;width:26px;height:18px;border-radius:3px;overflow:hidden;border:1px solid var(--line)}
 .flag i{flex:1}.flag i:nth-child(1){background:#ae1c28}.flag i:nth-child(2){background:#fff}.flag i:nth-child(3){background:#21468b}
-nav{display:flex;gap:4px;flex-wrap:wrap;flex:1}
-nav button{border:0;background:none;color:var(--ink);padding:7px 10px;font-size:15px;border-radius:999px;cursor:pointer;font:inherit;font-weight:600}
-nav button:hover{background:var(--soft)}nav button.on{background:var(--accent);color:#fff}
-.voice{font-size:12px;padding:4px 6px;border-radius:8px;max-width:190px}
-.llm{font-size:12px;margin-left:auto;color:var(--mute)}.llm.bad{color:var(--bad);font-weight:600}
+/* tab bar: 5 equal columns on one line */
+nav{max-width:1080px;margin:0 auto;padding:4px 18px 12px;display:grid;grid-template-columns:repeat(5,minmax(0,1fr));gap:6px}
+nav button{display:flex;align-items:center;justify-content:center;gap:8px;min-width:0;border:1px solid transparent;background:var(--soft);color:var(--ink);padding:9px 8px;border-radius:12px;cursor:pointer;font:inherit;font-size:15px;font-weight:600;white-space:nowrap;transition:background .15s,color .15s,transform .15s}
+nav button span:last-child{overflow:hidden;text-overflow:ellipsis}
+nav button .ic{font-size:18px;line-height:1}
+nav button:hover{border-color:var(--accent);transform:translateY(-1px)}
+nav button.on{background:var(--accent);color:#fff;box-shadow:0 4px 12px rgba(230,73,128,.3)}
+@media (max-width:760px){
+  nav{grid-template-columns:repeat(5,minmax(0,1fr));gap:4px;padding:2px 8px 10px}
+  nav button{flex-direction:column;gap:2px;padding:6px 2px;font-size:11px;line-height:1.15;white-space:normal;text-align:center}
+  nav button span:last-child{max-width:100%;overflow-wrap:anywhere}
+  .topbar{padding:8px 10px 4px}.brand{font-size:17px}
+}
+.voice{font-size:13px;padding:5px 8px;border-radius:999px;max-width:200px;background:var(--card)}
+.llm{font-size:12px;color:var(--mute);background:var(--soft);padding:5px 10px;border-radius:999px;white-space:nowrap}
+.llm.bad{color:var(--bad);background:#fff0f0;font-weight:600}
+@media (prefers-color-scheme:dark){.llm.bad{background:#3a1d1d}}
 main{max-width:1080px;margin:0 auto;padding:22px 18px 80px}
 h1{font-size:26px;margin:0 0 4px}h2{font-size:20px;margin:22px 0 10px}h3{margin:14px 0 6px}
 .sub{color:var(--mute);margin:0 0 18px}
@@ -133,5 +147,10 @@ main{position:relative;z-index:2}.top{z-index:6}
 .rat.wheel .r-body{animation:run .18s ease-in-out infinite alternate}@keyframes run{to{transform:translateY(-6px) rotate(3deg)}}
 .rat.wheel .r-foot.l{animation:step .18s infinite alternate}.rat.wheel .r-foot.r{animation:step .18s infinite alternate-reverse}@keyframes step{to{transform:translateY(-6px)}}
 @media (max-width:700px){.rat{transform:scale(.7);transform-origin:100% 100%;right:6px;bottom:6px}}
+/* keep the rat from covering table buttons: smaller, and reserve a right gutter when the screen is not wide */
+.rat{transform:scale(.8);transform-origin:100% 100%}
+@media (max-width:1480px) and (min-width:701px){main,.topbar,nav{max-width:calc(100vw - 320px)}}
+@media (max-width:1100px) and (min-width:701px){.rat{transform:scale(.6)}main,.topbar,nav{max-width:calc(100vw - 230px)}}
+@media (max-width:700px){.rat{transform:scale(.6)}main{padding-bottom:140px}}
 @media (prefers-reduced-motion:reduce){.rat *{animation-duration:0s!important}}
 @media print{.rat,.snow{display:none}}
